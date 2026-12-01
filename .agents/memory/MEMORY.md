@@ -1,1 +1,2 @@
 - [Contact verification trust](contact-verification-trust.md) — Keep OTP proof scoped to the app that performed it and to the exact current contact value.
+- [API key copying policy](api-key-copy-policy.md) — User approved one-time copying; do not add recoverable key storage without a new security decision.

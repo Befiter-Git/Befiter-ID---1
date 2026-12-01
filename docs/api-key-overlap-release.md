@@ -114,10 +114,10 @@ open. Closing it clears the displayed key. No raw key should enter application
 logs, browser storage, source control or chat.
 
 Copying a full key after closing the dialog is not possible with hash-only
-storage, including for existing production keys. Recoverable storage would
-require a separate security design and explicit approval. The recommendation
-is to keep one-time copying and save the credential in the caller's secret
-store or a password manager.
+storage, including for existing production keys. On 2026-12-01 the user approved
+keeping one-time copying, not recoverable key storage. Save the credential in
+the caller's secret store or a password manager. This decision does not authorize
+publishing, production key generation or revocation.
 
 ## Eventual cutover, only after release approval
 
