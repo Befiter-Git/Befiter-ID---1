@@ -9,6 +9,7 @@
     "start": "NODE_ENV=production node dist/index.cjs",
     "check": "tsc",
     "test:reassociation": "tsx --test server/app-link-reassociation.test.ts",
+    "test:api-keys": "tsx --test server/api-key-overlap.test.ts",
     "db:push": "drizzle-kit push"
   },
   "dependencies": {
