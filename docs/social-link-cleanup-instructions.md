@@ -1,9 +1,16 @@
 # Production duplicate-link correction
 
-## Current status
+## Current status (2026-12-01)
 
-Production has not been changed. Agent's production SQL access is read-only.
-The prepared procedure is `docs/social-link-cleanup.sql`.
+The authorized user ran the guarded correction in the Production SQL console.
+Post-correction read-only verification found three `befiter_com` links remain
+for the three reviewed Social user IDs, all three remaining rows retain the
+`tag` metadata, and no empty duplicate rows remain. Both global duplicate
+checks returned zero groups. The three reviewed identities and their three
+`befiter_store` links remain.
+
+The prepared procedure is `docs/social-link-cleanup.sql`; it is still a
+rollback-only rehearsal. It was not run as a committed script by Agent.
 
 The correction was rehearsed against synthetic temporary PostgreSQL tables:
 exactly three empty Social link rows were removed inside the transaction,
@@ -20,20 +27,20 @@ This is not a rehearsal against a full production fork.
    control if needed. Never paste credentials or a connection string into chat.
 4. Copy and run the **complete** `docs/social-link-cleanup.sql` file unchanged.
    It ends with `ROLLBACK`, so this first run saves no changes.
-5. Confirm the transaction's validation notice reports exactly three removed
-   duplicate connections, with member records, retained links and Store links
-   unchanged. The console should finish with `ROLLBACK`. Any error means stop:
-   do not remove checks or manually delete rows to get past it.
-6. After reviewing that result, the authorized operator may run the complete
-   procedure again with only the final `ROLLBACK;` changed to `COMMIT;`.
-   It repeats all checks and aborts if the reviewed rows have changed.
-   Never run only the DELETE portion.
-7. Ask Agent to recheck production duplicate counts and retained links using
+5. Run the complete guarded correction only after recovery checks and separate
+   explicit approval. It removes exactly three empty duplicate links, preserves
+   the tag-bearing rows and Store links, and aborts if any expectation changed.
+6. Ask Agent to recheck production duplicate counts and retained links using
    read-only queries, and recompute the Publish schema diff.
+
+For the 2026-12-01 cleanup, the user explicitly approved the saved change after
+the rollback-only rehearsal. They ran a guarded `DO` block in Production. The
+SQL console returned “Executed. No rows,” which is normal for a block with no
+result set. Subsequent SELECT-only verification confirmed the expected state.
 
 This SQL is a manual data correction, not a schema migration. It must not be
 added to startup, build, deployment, or Publish hooks. Publishing the schema
-still requires a separate approval; this correction does not publish code,
+still requires a separate approval; the correction did not publish code,
 create API keys, resolve existing TypeScript errors or change Social's secret.
 New duplicate writes remain possible until the unique indexes are published.
 

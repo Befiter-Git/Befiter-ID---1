@@ -3,15 +3,14 @@
 ## Status and boundaries
 
 Prepared in the development workspace only. Publishing is not authorized.
-Do not generate or revoke production credentials, copy development records, or
-change member identities or application links as part of this preparation.
+Do not generate or revoke production credentials or copy development records.
 
 The user selected the path that keeps returning-user reassociation on
 2026-12-01. Therefore this is no longer a key-only release plan: the selected
-path preserves and publishes the existing development contact-verification
-and reassociation feature schema after the exact production link duplicates
-are resolved. This choice is not authorization to execute a production write
-or publish.
+path preserves the existing development contact-verification and reassociation
+feature schema. This choice was followed by separate user approval for the
+specific duplicate-link cleanup. The user ran the correction in Production;
+Agent verified the result read-only. Publishing is still not authorized.
 
 Development already implements multiple keys per app. Production still has
 `api_keys_app_name_unique`, which prevents a second `befiter_com` key.
@@ -116,32 +115,29 @@ remain unresolved.
 
 ## Selected path: preserve reassociation
 
-1. Have an authorized production database operator review the guarded,
-   rollback-by-default `docs/social-link-cleanup.sql`. It removes only the
-   three empty duplicate `befiter_com` link rows and aborts if the expected
-   rows, metadata, counts, dependencies or preservation checks differ. The
-   script rehearsal used synthetic PostgreSQL fixtures only; it has not run
-   against production.
-2. Verify that the authorized operator's result shows three removed rows,
-   zero duplicate `(app_name, app_user_id)` groups, zero duplicate
-   `(befiter_id, app_name)` groups, and unchanged identity and Store-link
-   counts. Do not adjust or delete any other rows to make validation pass.
-3. Recompute the Publish diff and inspect all statements. It will include the
+1. The user ran the approved guarded duplicate-link correction in Production.
+   The SQL console displayed "Executed. No rows" because the `DO` block returns
+   no result set. Subsequent read-only verification confirmed that three
+   `befiter_com` links remain for the three reviewed accounts, all retain their
+   `tag` metadata, no empty duplicate rows remain, the three Store links remain,
+   and both duplicate-group counts are zero. Agent did not perform a production
+   write.
+2. Recompute the Publish diff and inspect all statements. It includes the
    contact-verification and reassociation tables plus link constraints and
    API-key overlap changes. Confirm the live deployment/source and production
    database binding before publish; production schema is still unchanged.
-4. Run project checks and build. The known `npm run check` errors remain and
+3. Run project checks and build. The known `npm run check` errors remain and
    must be explicitly resolved or reviewed before any release decision; this
    report does not waive them.
-5. Only after separate user approval, publish through Replit's Publish flow.
+4. Only after separate user approval, publish through Replit's Publish flow.
    Afterward, generate a second production `befiter_com` key from the
    published admin page, save it directly to Social's secret, republish Social,
    and verify. Keep the original key active until confirmed, then review
    revocation separately.
 
 This selected path preserves reassociation instead of removing its development
-tables/data or disabling its endpoints. It has not performed production
-cleanup, key generation, or publishing.
+tables/data or disabling its endpoints. The duplicate-link cleanup is complete.
+No API key was generated or revoked, and nothing has been published.
 
 ## Safe copying
 
