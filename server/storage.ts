@@ -13,6 +13,13 @@ import {
   type AppLinkReassociation,
 } from "@shared/schema";
 import {
+  DATE_OF_BIRTH_CHANGE_TTL_MS,
+  DateOfBirthUpdateError,
+  socialDobChangeRequiresOtp,
+  type DateOfBirthApp,
+} from "./date-of-birth";
+import { normalizeWebhookTimestamp } from "./webhook-schedule";
+import {
   ReassociationError,
   reassociateAppUserInTransaction,
   type ReassociationAppLink,
@@ -320,6 +327,23 @@ export interface CreateOrUpdateOptions {
   rejectedEmailAtIntake?: string | null;
 }
 
+export interface DateOfBirthStoreAuthorization {
+  actorRole: "crm_super_admin" | "brand_super_admin";
+  authorizationReference: string;
+  brandId?: string;
+  otpReference?: string;
+}
+
+export interface DateOfBirthUpdateInput {
+  befiterId: string;
+  appName: DateOfBirthApp;
+  appUserId: string;
+  dateOfBirth: string;
+  expectedDateOfBirth: string | null;
+  attestationReference?: string;
+  storeAuthorization?: DateOfBirthStoreAuthorization;
+}
+
 export interface IStorage {
   lookupByCurrentPhone(phone: string): Promise<BefiterId | undefined>;
   lookupAllByCurrentPhone(phone: string): Promise<BefiterId[]>;
@@ -360,6 +384,10 @@ export interface IStorage {
     verifiedByApp: string;
     verificationContext: ContactVerification["verificationContext"];
   }): Promise<{ verification: ContactVerification; challenge?: ContactVerificationChallenge }>;
+  updateDateOfBirth(input: DateOfBirthUpdateInput): Promise<{
+    identity: SerializedBefiterIdWithLinks;
+    changed: boolean;
+  }>;
   reassociateAppUser(input: ReassociationInput): Promise<Awaited<ReturnType<typeof reassociateAppUserInTransaction>>>;
   getContactVerification(
     befiterId: string,
@@ -571,6 +599,28 @@ export class DatabaseStorage implements IStorage {
         rejectedEmailAtIntake: rejectedEmail,
       }).returning();
 
+      if (newIdentity.dateOfBirth) {
+        await tx.insert(identityUpdates).values([
+          {
+            befiterId: newIdentity.id,
+            appName,
+            fieldChanged: "dateOfBirth",
+            oldValue: null,
+            newValue: newIdentity.dateOfBirth,
+          },
+          {
+            befiterId: newIdentity.id,
+            appName,
+            fieldChanged: "dateOfBirth.authorization",
+            oldValue: null,
+            newValue: JSON.stringify({
+              method: "authenticated_social_login",
+              appUserId,
+            }),
+          },
+        ]);
+      }
+
       await tx.insert(appLinks).values({ befiterId: newIdentity.id, appName, appUserId, metadata });
       if (metadata && "fitnessGoals" in metadata) {
         await this.mirrorFitnessGoalsToLegacyTx(tx, newIdentity.id);
@@ -706,6 +756,234 @@ export class DatabaseStorage implements IStorage {
     }
     return updated;
    });
+  }
+
+  async updateDateOfBirth(input: DateOfBirthUpdateInput): Promise<{
+    identity: SerializedBefiterIdWithLinks;
+    changed: boolean;
+  }> {
+    return await transactionWithWebhookWake(async (tx) => {
+      await tx.execute(sql`
+        SELECT ${befiterIds.id}
+        FROM ${befiterIds}
+        WHERE ${befiterIds.id} = ${input.befiterId}
+        FOR UPDATE
+      `);
+      const [existing] = await tx.select().from(befiterIds)
+        .where(eq(befiterIds.id, input.befiterId))
+        .limit(1);
+      if (!existing) {
+        throw new DateOfBirthUpdateError("Identity not found", 404, "IDENTITY_NOT_FOUND");
+      }
+
+      const links = await tx.select().from(appLinks)
+        .where(and(
+          eq(appLinks.befiterId, input.befiterId),
+          eq(appLinks.appName, input.appName),
+        ));
+      if (links.length !== 1 || links[0].appUserId !== input.appUserId) {
+        throw new DateOfBirthUpdateError(
+          "The app user ID does not match the identity's existing application link",
+          403,
+          "APP_LINK_MISMATCH",
+        );
+      }
+
+      if (existing.dateOfBirth === input.dateOfBirth) {
+        return {
+          identity: serializeIdentity({ ...existing, appLinks: await tx.select().from(appLinks).where(eq(appLinks.befiterId, input.befiterId)) }),
+          changed: false,
+        };
+      }
+
+      if (existing.dateOfBirth !== input.expectedDateOfBirth) {
+        throw new DateOfBirthUpdateError(
+          "The stored date of birth changed since the caller reviewed it",
+          409,
+          "DOB_CONFLICT",
+        );
+      }
+
+      let authorizationAudit: Record<string, unknown>;
+      if (input.appName === "befiter_com") {
+        if (!socialDobChangeRequiresOtp(input.appName, existing.dateOfBirth, input.dateOfBirth)) {
+          authorizationAudit = {
+            method: "authenticated_social_login",
+            appUserId: input.appUserId,
+          };
+        } else {
+          const reference = input.attestationReference;
+          if (!reference) {
+            throw new DateOfBirthUpdateError(
+              "A fresh email or WhatsApp OTP attestation is required to change an existing date of birth",
+              403,
+              "DOB_OTP_REQUIRED",
+            );
+          }
+
+          await tx.execute(sql`
+            SELECT ${contactVerificationChallenges.id}
+            FROM ${contactVerificationChallenges}
+            WHERE ${contactVerificationChallenges.reference} = ${reference}
+            FOR UPDATE
+          `);
+          const [challenge] = await tx.select().from(contactVerificationChallenges)
+            .where(eq(contactVerificationChallenges.reference, reference))
+            .limit(1);
+          if (!challenge) {
+            throw new DateOfBirthUpdateError(
+              "A matching date-of-birth change attestation was not found",
+              403,
+              "DOB_ATTESTATION_INVALID",
+            );
+          }
+          if (challenge.consumedAt) {
+            throw new DateOfBirthUpdateError(
+              "This date-of-birth change attestation has already been used",
+              409,
+              "DOB_ATTESTATION_USED",
+            );
+          }
+          if (challenge.invalidatedAt) {
+            throw new DateOfBirthUpdateError(
+              "This date-of-birth change attestation is no longer valid",
+              409,
+              "DOB_ATTESTATION_INVALIDATED",
+            );
+          }
+          if (
+            challenge.befiterId !== input.befiterId
+            || challenge.verifiedByApp !== input.appName
+            || challenge.purpose !== "date_of_birth_change"
+            || challenge.subjectAppUserId !== input.appUserId
+          ) {
+            throw new DateOfBirthUpdateError(
+              "The OTP attestation is not bound to this identity and Social account",
+              403,
+              "DOB_ATTESTATION_BINDING_MISMATCH",
+            );
+          }
+          const ageMs = Date.now() - challenge.verifiedAt.getTime();
+          if (ageMs < 0 || ageMs > DATE_OF_BIRTH_CHANGE_TTL_MS) {
+            throw new DateOfBirthUpdateError(
+              "The OTP attestation has expired",
+              409,
+              "DOB_ATTESTATION_EXPIRED",
+            );
+          }
+
+          const attestedContact = challenge.contactType === "email"
+            ? challenge.contactValue.trim().toLowerCase()
+            : challenge.contactValue;
+          const currentContact = challenge.contactType === "email"
+            ? existing.email.trim().toLowerCase()
+            : existing.currentPhone;
+          if (attestedContact !== currentContact) {
+            throw new DateOfBirthUpdateError(
+              "The verified contact no longer matches the identity",
+              409,
+              "CONTACT_MISMATCH",
+            );
+          }
+
+          const [verification] = await tx.select().from(contactVerifications)
+            .where(and(
+              eq(contactVerifications.befiterId, input.befiterId),
+              eq(contactVerifications.contactType, challenge.contactType),
+              eq(contactVerifications.contactValue, challenge.contactValue),
+              eq(contactVerifications.verifiedByApp, input.appName),
+              isNull(contactVerifications.invalidatedAt),
+            ))
+            .limit(1);
+          const method = verification?.verificationContext?.method;
+          const methodMatchesContact = challenge.contactType === "email"
+            ? method === "email_otp"
+            : method === "whatsapp_otp";
+          if (!methodMatchesContact) {
+            throw new DateOfBirthUpdateError(
+              "Changing an existing date of birth requires email or WhatsApp OTP",
+              403,
+              "DOB_OTP_METHOD_NOT_ALLOWED",
+            );
+          }
+
+          const [consumed] = await tx.update(contactVerificationChallenges)
+            .set({ consumedAt: new Date() })
+            .where(and(
+              eq(contactVerificationChallenges.reference, reference),
+              isNull(contactVerificationChallenges.consumedAt),
+              isNull(contactVerificationChallenges.invalidatedAt),
+            ))
+            .returning({ id: contactVerificationChallenges.id });
+          if (!consumed) {
+            throw new DateOfBirthUpdateError(
+              "This date-of-birth change attestation has already been used",
+              409,
+              "DOB_ATTESTATION_USED",
+            );
+          }
+          authorizationAudit = {
+            method,
+            reference,
+            subjectAppUserId: input.appUserId,
+            verifiedAt: challenge.verifiedAt.toISOString(),
+          };
+        }
+      } else {
+        if (!input.storeAuthorization) {
+          throw new DateOfBirthUpdateError(
+            "Store must submit its server-side authorization context",
+            403,
+            "STORE_AUTHORIZATION_REQUIRED",
+          );
+        }
+        authorizationAudit = {
+          method: input.storeAuthorization.actorRole === "crm_super_admin"
+            ? "crm_super_admin"
+            : "brand_super_admin_otp",
+          actorRole: input.storeAuthorization.actorRole,
+          authorizationReference: input.storeAuthorization.authorizationReference,
+          ...(input.storeAuthorization.brandId ? { brandId: input.storeAuthorization.brandId } : {}),
+          ...(input.storeAuthorization.otpReference ? { otpReference: input.storeAuthorization.otpReference } : {}),
+          appUserId: input.appUserId,
+        };
+      }
+
+      await tx.update(befiterIds)
+        .set({ dateOfBirth: input.dateOfBirth, updatedAt: new Date() })
+        .where(eq(befiterIds.id, input.befiterId));
+      await tx.insert(identityUpdates).values([
+        {
+          befiterId: input.befiterId,
+          appName: input.appName,
+          fieldChanged: "dateOfBirth",
+          oldValue: existing.dateOfBirth,
+          newValue: input.dateOfBirth,
+        },
+        {
+          befiterId: input.befiterId,
+          appName: input.appName,
+          fieldChanged: "dateOfBirth.authorization",
+          oldValue: null,
+          newValue: JSON.stringify(authorizationAudit),
+        },
+      ]);
+
+      const [identityRow] = await tx.select().from(befiterIds)
+        .where(eq(befiterIds.id, input.befiterId))
+        .limit(1);
+      const updatedLinks = await tx.select().from(appLinks)
+        .where(eq(appLinks.befiterId, input.befiterId));
+      const identity = serializeIdentity({ ...identityRow, appLinks: updatedLinks });
+      await insertWebhookEventsTx(tx, "identity.updated", {
+        source_app: input.appName,
+        changed_fields: ["dateOfBirth"],
+        befiter_id: input.befiterId,
+        dateOfBirth: input.dateOfBirth,
+        identity,
+      });
+      return { identity, changed: true };
+    });
   }
 
   async adminUpdateIdentity(befiterId: string, data: Partial<BefiterId>, adminUsername: string): Promise<SerializedBefiterIdWithLinks> {
@@ -1121,17 +1399,20 @@ export class DatabaseStorage implements IStorage {
       }
 
       const context = input.verificationContext;
-      const hasReassociationPurpose = context.purpose === "app_user_reassociation";
-      if (hasReassociationPurpose !== Boolean(context.subjectAppUserId)
-        || (hasReassociationPurpose && !context.reference)) {
+      const hasBoundPurpose = Boolean(context.purpose);
+      if (hasBoundPurpose !== Boolean(context.subjectAppUserId)
+        || (hasBoundPurpose && !context.reference)) {
         throw new ContactVerificationReferenceConflictError();
       }
 
       let challenge: ContactVerificationChallenge | undefined;
-      if (hasReassociationPurpose && context.reference && context.subjectAppUserId) {
+      if (hasBoundPurpose && context.purpose && context.reference && context.subjectAppUserId) {
         const [usedAudit] = await tx.select({ id: appLinkReassociations.id })
           .from(appLinkReassociations)
-          .where(eq(appLinkReassociations.attestationReference, context.reference))
+          .where(and(
+            eq(appLinkReassociations.attestationReference, context.reference),
+            eq(appLinkReassociations.appName, input.verifiedByApp),
+          ))
           .limit(1);
         if (usedAudit) throw new ContactVerificationReferenceUsedError();
 
@@ -1187,13 +1468,13 @@ export class DatabaseStorage implements IStorage {
         },
       }).returning();
 
-      if (hasReassociationPurpose && context.reference && context.subjectAppUserId && !challenge) {
+      if (hasBoundPurpose && context.purpose && context.reference && context.subjectAppUserId && !challenge) {
         const [insertedChallenge] = await tx.insert(contactVerificationChallenges).values({
           befiterId: input.befiterId,
           contactType: input.contactType,
           contactValue: input.contactValue,
           verifiedByApp: input.verifiedByApp,
-          purpose: "app_user_reassociation",
+          purpose: context.purpose,
           subjectAppUserId: context.subjectAppUserId,
           reference: context.reference,
           verifiedAt: new Date(),
@@ -1409,7 +1690,7 @@ export class DatabaseStorage implements IStorage {
       nextAttemptAt: sql<Date | null>`min(${webhookEvents.nextAttemptAt})`,
     }).from(webhookEvents)
       .where(eq(webhookEvents.status, "pending"));
-    return row?.nextAttemptAt ?? undefined;
+    return normalizeWebhookTimestamp(row?.nextAttemptAt);
   }
 
   async markWebhookDelivered(id: string): Promise<void> {

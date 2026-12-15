@@ -133,7 +133,7 @@ Whenever an identity is created, updated, or linked to an app, this service publ
 
 - All identity-returning endpoints respond with the full `BefiterIdWithLinks` shape (identity fields + `appLinks` array)
 - `height` and `weight` are serialized as JSON numbers (not strings) via `serializeIdentity()` helper in `storage.ts`
-- `dateOfBirth` and `anniversary` validated as `YYYY-MM-DD` on patch
+- `dateOfBirth` uses its authorized date-of-birth endpoint; `anniversary` remains validated as `YYYY-MM-DD` on patch
 - `languagePreference` accepted on patch/upsert (BCP 47 code, defaults to `"en"`)
 - `fitnessGoals` validated against `VALID_FITNESS_GOALS` enum: Weight Loss, Muscle Gain, Flexibility, Endurance, General Fitness, Rehabilitation, Sports Performance, Stress Relief
 - `updatedAt` refreshed on every successful patch/update via storage layer
@@ -169,9 +169,37 @@ Content-Type: application/json
 }
 ```
 
-Use `phone` with `phone_otp` for phone verification. Email is trimmed/lowercased and phone is normalized before the service checks it against the identity's current contact. A mismatch returns `409 CONTACT_MISMATCH`; browser-origin requests are rejected. The app identity is taken from the API key, never from the request body.
+Use `phone` with `phone_otp` for phone verification. For BeFiter.com DOB changes, use `whatsapp_otp` for WhatsApp phone verification. Email is trimmed/lowercased and phone is normalized before the service checks it against the identity's current contact. A mismatch returns `409 CONTACT_MISMATCH`; browser-origin requests are rejected. The app identity is taken from the API key, never from the request body.
 
 Lookup returns `contact_verification.email` and `.phone`, each with `verified`, `verified_by_app`, and `verified_at`. Status is scoped to the calling app. Existing identities start unverified, and changing a contact invalidates its previous attestations. The API key must remain on the app backend; matching contact text or linking an app does not create verification status.
+
+### Date-of-birth updates
+
+Use the authenticated server-to-server endpoint `POST /api/identity/:befiterId/date-of-birth` with `appUserId`, a valid past-or-today `dateOfBirth` (`YYYY-MM-DD`), and `expectedDateOfBirth` (the value last read, or `null` when missing). The ID must already have exactly one app link whose `appUserId` matches. A stale expected value returns `409 DOB_CONFLICT`; blank values are rejected and cannot clear DOB.
+
+- BeFiter.com may set a missing DOB after its backend has authenticated the user. Changing an existing DOB requires a fresh `date_of_birth_change` contact-verification attestation, bound to the same identity and Social user ID, using email OTP or WhatsApp OTP. The proof expires after 10 minutes and is single-use.
+- BeFiter.Store must send a server-side `storeAuthorization` context. CRM Super Admin context uses `actorRole: "crm_super_admin"` and an authorization reference. Brand Super Admin context uses `actorRole: "brand_super_admin"`, its brand ID, and an OTP reference. Store remains responsible for enforcing its admin permissions, OTP, and brand scope before calling this endpoint; the ID service trusts the authenticated Store backend.
+- Social may include DOB during creation of a new identity after its backend has authenticated the member. Store must create/upsert the identity without DOB, then call the DOB endpoint with Store authorization context. Existing DOB changes through generic APIs and the admin profile editor are blocked so they cannot bypass this policy.
+- Successful changes write the prior and new DOB plus an adjacent authorization-context audit entry, then enqueue a signed `identity.updated` webhook. The event includes `data.befiter_id`, `data.dateOfBirth`, and the canonical `data.identity.dateOfBirth`.
+
+For a Social change, first call the existing contact-verification endpoint after Social verifies the member's current email or WhatsApp OTP, setting `context.purpose` to `date_of_birth_change`, `context.subjectAppUserId` to the linked Social ID, and a unique reference of at least 32 characters. Then pass the returned attestation reference to the DOB endpoint. For first-time Social entry, no OTP attestation is required.
+
+Social OTP attestation request:
+
+```json
+{
+  "contactType": "email",
+  "contactValue": "member@example.test",
+  "context": {
+    "method": "email_otp",
+    "reference": "a-unique-reference-with-at-least-32-characters",
+    "purpose": "date_of_birth_change",
+    "subjectAppUserId": "social-user-123"
+  }
+}
+```
+
+Then send `appUserId`, `dateOfBirth`, `expectedDateOfBirth`, and the returned `date_of_birth_attestation.reference` to the DOB endpoint. Store sends those first three fields plus `storeAuthorization`, for example `{ "actorRole": "brand_super_admin", "authorizationReference": "store-audit-ref", "brandId": "brand-123", "otpReference": "store-otp-ref" }`; CRM uses `actorRole: "crm_super_admin"` and `authorizationReference` without brand/OTP fields.
 
 ### BeFiter.com returning-user reassociation
 

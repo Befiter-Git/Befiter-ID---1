@@ -29,31 +29,37 @@ import { apiKeyAuth } from "./auth";
 import { requireAdminSession, sessionMiddleware } from "./admin-auth";
 import { readRateLimiter, writeRateLimiter, adminLoginLimiter, apiError } from "./security";
 import { normalisePhone } from "./phone-utils";
-import { insertBefiterIdSchema, updateBefiterIdSchema, patchBefiterIdSchema, upsertBefiterIdSchema, insertLeadSchema, patchLeadSchema } from "@shared/schema";
+import { insertBefiterIdSchema, updateBefiterIdSchema, patchBefiterIdSchema, upsertBefiterIdSchema, insertLeadSchema, patchLeadSchema, isValidDateOfBirth } from "@shared/schema";
+import {
+  DATE_OF_BIRTH_CHANGE_TTL_MS,
+  DateOfBirthUpdateError,
+  dateOfBirthUpdateRequestSchema,
+  isDateOfBirthApp,
+} from "./date-of-birth";
 import { z } from "zod";
 
 const contactVerificationRequestSchema = z.object({
   contactType: z.enum(["email", "phone"]),
   contactValue: z.string().trim().min(1).max(254),
   context: z.object({
-    method: z.enum(["email_otp", "phone_otp"]),
+    method: z.enum(["email_otp", "phone_otp", "whatsapp_otp"]),
     reference: z.string().trim().min(1).max(128).optional(),
-    purpose: z.literal("app_user_reassociation").optional(),
+    purpose: z.enum(["app_user_reassociation", "date_of_birth_change"]).optional(),
     subjectAppUserId: z.string().trim().min(1).max(200).optional(),
   }).strict(),
 }).strict().superRefine((request, ctx) => {
-  const hasPurpose = request.context.purpose === "app_user_reassociation";
+  const hasPurpose = request.context.purpose !== undefined;
   if (hasPurpose && (!request.context.reference || !request.context.subjectAppUserId)) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: "Reassociation attestations require a unique reference and subjectAppUserId",
+      message: "Purpose-bound attestations require a unique reference and subjectAppUserId",
       path: ["context"],
     });
   }
   if (hasPurpose && (request.context.reference?.length ?? 0) < 32) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: "Reassociation references must contain at least 32 characters",
+      message: "Purpose-bound references must contain at least 32 characters",
       path: ["context", "reference"],
     });
   }
@@ -64,6 +70,16 @@ const contactVerificationRequestSchema = z.object({
       path: ["context", "subjectAppUserId"],
     });
   }
+  const methodMatchesContact = request.contactType === "email"
+    ? request.context.method === "email_otp"
+    : request.context.method === "phone_otp" || request.context.method === "whatsapp_otp";
+  if (!methodMatchesContact) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Verification method does not match contact type",
+      path: ["context", "method"],
+    });
+  }
 });
 
 const reassociateAppUserRequestSchema = z.object({
@@ -71,6 +87,12 @@ const reassociateAppUserRequestSchema = z.object({
   newAppUserId: z.string().trim().min(1).max(200),
   attestationReference: z.string().trim().min(32).max(128),
 }).strict();
+
+function validateOptionalDobInput(value: unknown): { ok: true; value?: string } | { ok: false } {
+  if (value === undefined || value === null || value === "") return { ok: true };
+  if (typeof value !== "string" || !isValidDateOfBirth(value)) return { ok: false };
+  return { ok: true, value };
+}
 
 async function resolveContactMatches(email?: string, normalizedPhone?: string) {
   const [emailIdentity, phoneMatches] = await Promise.all([
@@ -171,8 +193,21 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     try {
       const existing = await storage.getIdentity(req.params.befiterId);
       if (!existing) return res.status(404).json({ error: "Identity not found" });
+      const requestedDob = req.body?.dateOfBirth === "" || req.body?.dateOfBirth == null
+        ? null
+        : req.body.dateOfBirth;
+      if (
+        req.body && Object.hasOwn(req.body, "dateOfBirth")
+        && requestedDob !== existing.dateOfBirth
+      ) {
+        return res.status(409).json({
+          error: "Date of birth must be changed through the authorized Store or Social API flow",
+          code: "DOB_UPDATE_REQUIRES_AUTHORIZED_ENDPOINT",
+        });
+      }
       const adminUsername = req.session.adminUsername || "admin";
-      const updated = await storage.adminUpdateIdentity(req.params.befiterId, req.body, adminUsername);
+      const { dateOfBirth: _ignoredDob, ...safeUpdate } = req.body ?? {};
+      const updated = await storage.adminUpdateIdentity(req.params.befiterId, safeUpdate, adminUsername);
       return res.json({ identity: updated });
     } catch (err) {
       console.error(err);
@@ -368,10 +403,28 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           code: "APP_NOT_ALLOWED",
         });
       }
-      if (context.method !== `${contactType}_otp`) {
+      if (
+        context.purpose === "date_of_birth_change"
+        && req.appName !== "befiter_com"
+      ) {
+        return res.status(403).json({
+          error: "Only BeFiter.com may create date-of-birth change attestations",
+          code: "APP_NOT_ALLOWED",
+        });
+      }
+      const methodMatchesContact = contactType === "email"
+        ? context.method === "email_otp"
+        : context.method === "phone_otp" || context.method === "whatsapp_otp";
+      if (!methodMatchesContact) {
         return res.status(422).json({
           error: "Verification method does not match contact type",
           code: "VERIFICATION_METHOD_MISMATCH",
+        });
+      }
+      if (context.purpose === "date_of_birth_change" && context.method !== "email_otp" && context.method !== "whatsapp_otp") {
+        return res.status(422).json({
+          error: "Changing an existing date of birth requires email or WhatsApp OTP",
+          code: "DOB_OTP_METHOD_NOT_ALLOWED",
         });
       }
 
@@ -390,6 +443,18 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
 
       try {
+        if (context.purpose === "date_of_birth_change") {
+          const linkedIdentity = await storage.lookupByAppUserId(
+            req.appName!,
+            context.subjectAppUserId!,
+          );
+          if (linkedIdentity?.id !== req.params.befiterId) {
+            return res.status(403).json({
+              error: "The Social user ID is not linked to this identity",
+              code: "APP_LINK_MISMATCH",
+            });
+          }
+        }
         const result = await storage.recordContactVerification({
           befiterId: req.params.befiterId as string,
           contactType,
@@ -406,13 +471,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             context: result.verification.verificationContext,
           },
           ...(result.challenge ? {
-            reassociation_attestation: {
+            [result.challenge.purpose === "date_of_birth_change"
+              ? "date_of_birth_attestation"
+              : "reassociation_attestation"]: {
               reference: result.challenge.reference,
               purpose: result.challenge.purpose,
               subject_app_user_id: result.challenge.subjectAppUserId,
               verified_at: result.challenge.verifiedAt.toISOString(),
               expires_at: new Date(
-                result.challenge.verifiedAt.getTime() + APP_USER_REASSOCIATION_TTL_MS,
+                result.challenge.verifiedAt.getTime() + (
+                  result.challenge.purpose === "date_of_birth_change"
+                    ? DATE_OF_BIRTH_CHANGE_TTL_MS
+                    : APP_USER_REASSOCIATION_TTL_MS
+                ),
               ).toISOString(),
             },
           } : {}),
@@ -432,6 +503,75 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         }
         console.error(err);
         return res.status(500).json({ error: "Failed to record contact verification" });
+      }
+    },
+  );
+
+  app.post(
+    "/api/identity/:befiterId/date-of-birth",
+    apiKeyAuth,
+    writeRateLimiter,
+    async (req: Request, res: Response) => {
+      if (req.get("origin") || req.get("referer")) {
+        return res.status(403).json({
+          error: "Date-of-birth updates must come from an application backend",
+          code: "SERVER_TO_SERVER_ONLY",
+        });
+      }
+      if (!isDateOfBirthApp(req.appName)) {
+        return res.status(403).json({
+          error: "Only BeFiter.com and BeFiter.Store may update date of birth",
+          code: "APP_NOT_ALLOWED",
+        });
+      }
+
+      const parsed = dateOfBirthUpdateRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(422).json({
+          error: "Invalid date-of-birth update request",
+          code: "VALIDATION_FAILED",
+          details: parsed.error.flatten(),
+        });
+      }
+      if (req.appName === "befiter_store" && !parsed.data.storeAuthorization) {
+        return res.status(403).json({
+          error: "Store must submit its server-side authorization context",
+          code: "STORE_AUTHORIZATION_REQUIRED",
+        });
+      }
+      if (req.appName === "befiter_com" && parsed.data.storeAuthorization) {
+        return res.status(400).json({
+          error: "Store authorization context is not valid for BeFiter.com",
+          code: "VALIDATION_FAILED",
+        });
+      }
+      if (req.appName === "befiter_store" && parsed.data.attestationReference) {
+        return res.status(400).json({
+          error: "Social OTP attestations are not valid for Store updates",
+          code: "VALIDATION_FAILED",
+        });
+      }
+
+      try {
+        const result = await storage.updateDateOfBirth({
+          befiterId: req.params.befiterId as string,
+          appName: req.appName,
+          appUserId: parsed.data.appUserId,
+          dateOfBirth: parsed.data.dateOfBirth,
+          expectedDateOfBirth: parsed.data.expectedDateOfBirth,
+          attestationReference: parsed.data.attestationReference,
+          storeAuthorization: parsed.data.storeAuthorization,
+        });
+        return res.json({
+          changed: result.changed,
+          identity: scopeFitnessGoalsToApp(result.identity, req.appName),
+        });
+      } catch (error) {
+        if (error instanceof DateOfBirthUpdateError) {
+          return res.status(error.status).json({ error: error.message, code: error.code });
+        }
+        console.error(error);
+        return res.status(500).json({ error: "Failed to update date of birth" });
       }
     },
   );
@@ -513,6 +653,26 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     try {
       const warnings: string[] = [];
       const incoming = { ...req.body };
+      const dobInput = validateOptionalDobInput(incoming.dateOfBirth);
+      if (!dobInput.ok) {
+        return res.status(422).json({
+          error: "dateOfBirth must be a valid YYYY-MM-DD date that is not in the future",
+          code: "INVALID_DATE_OF_BIRTH",
+        });
+      }
+      if (req.appName === "befiter_store" && dobInput.value) {
+        return res.status(409).json({
+          error: "Store must submit DOB through the authorized date-of-birth endpoint",
+          code: "DOB_UPDATE_REQUIRES_AUTHORIZED_ENDPOINT",
+        });
+      }
+      if (dobInput.value && req.appName !== "befiter_com") {
+        return res.status(403).json({
+          error: "Only Social may include DOB during new identity creation",
+          code: "APP_NOT_ALLOWED",
+        });
+      }
+      if (incoming.dateOfBirth === null || incoming.dateOfBirth === "") delete incoming.dateOfBirth;
       if (incoming.phone && !incoming.currentPhone) {
         incoming.currentPhone = incoming.phone;
       }
@@ -595,6 +755,16 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         normalisedPhone ?? undefined,
       );
       if (matches.conflict) return contactMatchConflict(res);
+      if (
+        matches.identity
+        && parsed.data.dateOfBirth !== undefined
+        && parsed.data.dateOfBirth !== matches.identity.dateOfBirth
+      ) {
+        return res.status(409).json({
+          error: "Existing date of birth must be changed through the authorized date-of-birth endpoint",
+          code: "DOB_UPDATE_REQUIRES_AUTHORIZED_ENDPOINT",
+        });
+      }
 
       const result = await storage.createOrUpdateIdentity(
         parsed.data as InsertBefiterId, req.appName!, appUserId,
@@ -616,6 +786,26 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     try {
       const warnings: string[] = [];
       const incoming = { ...req.body };
+      const dobInput = validateOptionalDobInput(incoming.dateOfBirth);
+      if (!dobInput.ok) {
+        return res.status(422).json({
+          error: "dateOfBirth must be a valid YYYY-MM-DD date that is not in the future",
+          code: "INVALID_DATE_OF_BIRTH",
+        });
+      }
+      if (req.appName === "befiter_store" && dobInput.value) {
+        return res.status(409).json({
+          error: "Store must submit DOB through the authorized date-of-birth endpoint",
+          code: "DOB_UPDATE_REQUIRES_AUTHORIZED_ENDPOINT",
+        });
+      }
+      if (dobInput.value && req.appName !== "befiter_com") {
+        return res.status(403).json({
+          error: "Only Social may include DOB during new identity creation",
+          code: "APP_NOT_ALLOWED",
+        });
+      }
+      if (incoming.dateOfBirth === null || incoming.dateOfBirth === "") delete incoming.dateOfBirth;
       const appUserId: string | undefined = incoming.appUserId;
       if (!appUserId || typeof appUserId !== "string") {
         return res.status(400).json({ error: "appUserId is required" });
@@ -681,6 +871,19 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         && contactMatches.identity.id !== byAppUserId.id
       ) {
         return contactMatchConflict(res);
+      }
+      if (
+        (byAppUserId || contactMatches.identity)
+        && normalisedProfileData.dateOfBirth !== undefined
+        && normalisedProfileData.dateOfBirth !== (byAppUserId ?? contactMatches.identity)?.dateOfBirth
+      ) {
+        return res.status(409).json({
+          error: "Existing date of birth must be changed through the authorized date-of-birth endpoint",
+          code: "DOB_UPDATE_REQUIRES_AUTHORIZED_ENDPOINT",
+        });
+      }
+      if (byAppUserId || contactMatches.identity) {
+        delete normalisedProfileData.dateOfBirth;
       }
       if (byAppUserId) {
         if (Object.keys(normalisedProfileData).length > 0 || Object.keys(metadata).length > 0) {
@@ -792,9 +995,22 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (!existing) return res.status(404).json({ error: "Identity not found" });
       const linked = existing.appLinks.some(l => l.appName === req.appName);
       if (!linked) return res.status(403).json({ error: "Forbidden - identity not linked to your application" });
+      const requestedDob = req.body?.dateOfBirth === "" || req.body?.dateOfBirth == null
+        ? null
+        : req.body.dateOfBirth;
+      if (
+        req.body && Object.hasOwn(req.body, "dateOfBirth")
+        && requestedDob !== existing.dateOfBirth
+      ) {
+        return res.status(409).json({
+          error: "Date of birth must be changed through the authorized date-of-birth endpoint",
+          code: "DOB_UPDATE_REQUIRES_AUTHORIZED_ENDPOINT",
+        });
+      }
 
       const warnings: string[] = [];
       const body = { ...req.body };
+      delete body.dateOfBirth;
       delete body.currentPhone;
       delete body.previousPhones;
       delete body.phone;
@@ -835,8 +1051,25 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
   app.patch("/api/identity/:id", apiKeyAuth, writeRateLimiter, async (req: Request, res: Response) => {
     try {
+      const existing = await storage.getIdentity(req.params.id);
+      if (!existing || !existing.appLinks.some(link => link.appName === req.appName)) {
+        return res.status(403).json({ error: "Forbidden - identity not linked to your application" });
+      }
+      const requestedDob = req.body?.dateOfBirth === "" || req.body?.dateOfBirth == null
+        ? null
+        : req.body.dateOfBirth;
+      if (
+        req.body && Object.hasOwn(req.body, "dateOfBirth")
+        && requestedDob !== existing.dateOfBirth
+      ) {
+        return res.status(409).json({
+          error: "Date of birth must be changed through the authorized date-of-birth endpoint",
+          code: "DOB_UPDATE_REQUIRES_AUTHORIZED_ENDPOINT",
+        });
+      }
       const warnings: string[] = [];
       const { cleaned, metadata } = extractMetadataBucket({ ...req.body });
+      delete cleaned.dateOfBirth;
       // Drop email if malformed - never let bad values overwrite a good email
       if (typeof cleaned.email === "string" && !isValidEmail((cleaned.email as string).trim())) {
         delete cleaned.email;
@@ -847,9 +1080,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return res.status(400).json({ error: "Validation failed", details: parseResult.error.flatten() });
       }
       for (const f of parseResult.dropped) warnings.push(`field_dropped:${f}`);
-      const linked = await storage.isAppLinked(req.params.id, req.appName!);
-      if (!linked) return res.status(403).json({ error: "Forbidden - identity not linked to your application" });
-
       const data = { ...parseResult.data };
       if (data.phone) {
         try {

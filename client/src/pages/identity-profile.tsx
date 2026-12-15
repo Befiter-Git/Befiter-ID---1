@@ -281,7 +281,7 @@ export default function IdentityProfile() {
                   <EditableField label="Full Name" name="fullName" value={val("fullName")} onChange={handleChange} />
                   <EditableField label="Current Phone" name="currentPhone" value={val("currentPhone")} onChange={handleChange} locked />
                   <EditableField label="Email" name="email" value={val("email")} onChange={handleChange} locked />
-                  <EditableField label="Date of Birth" name="dateOfBirth" value={val("dateOfBirth")} onChange={handleChange} />
+                  <ReadOnlyField label="Date of Birth" value={identity.dateOfBirth ?? undefined} />
                   <EditableField label="Gender" name="gender" value={val("gender")} onChange={handleChange} />
                   <EditableField label="Profile Photo URL" name="profilePhoto" value={val("profilePhoto")} onChange={handleChange} />
                   <PreviousPhonesField phones={identity.previousPhones} />

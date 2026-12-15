@@ -3,6 +3,18 @@ import { pgTable, text, varchar, boolean, timestamp, date, numeric, integer, jso
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
+export function isValidDateOfBirth(value: unknown, now = new Date()): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value) return false;
+  return value <= now.toISOString().slice(0, 10);
+}
+
+const dateOfBirthSchema = z.string().refine(
+  (value) => isValidDateOfBirth(value),
+  "Must be a valid YYYY-MM-DD date that is not in the future",
+);
+
 export const adminAuditLog = pgTable("admin_audit_log", {
   id: varchar("id", { length: 50 }).primaryKey().default(sql`gen_random_uuid()`),
   action: text("action").notNull(),
@@ -115,6 +127,7 @@ export const insertBefiterIdSchema = createInsertSchema(befiterIds).omit({
   injuries: z.string().max(5000).optional(),
   healthConditions: z.string().max(5000).optional(),
   gender: z.string().max(50).optional(),
+  dateOfBirth: dateOfBirthSchema.optional(),
 });
 
 export const VALID_FITNESS_GOALS = [
@@ -156,7 +169,7 @@ export const updateBefiterIdSchema = createInsertSchema(befiterIds).omit({
   injuries: z.string().max(5000).optional(),
   healthConditions: z.string().max(5000).optional(),
   gender: z.string().max(50).optional(),
-  dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Must be YYYY-MM-DD format").optional(),
+  dateOfBirth: dateOfBirthSchema.optional(),
   anniversary: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Must be YYYY-MM-DD format").optional(),
   fitnessGoals: z.array(z.string().max(100)).optional(),
   metadata: z.record(z.unknown()).optional(),
@@ -166,7 +179,7 @@ export const patchBefiterIdSchema = z.object({
   fullName: z.string().min(1).max(200).optional(),
   phone: z.string().min(1).max(30).optional(),
   email: z.string().min(1).max(254).optional(),
-  dateOfBirth: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Must be YYYY-MM-DD format").optional(),
+  dateOfBirth: dateOfBirthSchema.optional(),
   gender: z.string().max(50).optional(),
   profilePhoto: z.string().max(2048).optional(),
   country: z.string().max(100).optional(),
@@ -320,9 +333,9 @@ export const contactVerifications = pgTable("contact_verifications", {
   verifiedByApp: text("verified_by_app").notNull(),
   verificationContext: jsonb("verification_context")
     .$type<{
-      method: "email_otp" | "phone_otp";
+      method: "email_otp" | "phone_otp" | "whatsapp_otp";
       reference?: string;
-      purpose?: "app_user_reassociation";
+      purpose?: "app_user_reassociation" | "date_of_birth_change";
       subjectAppUserId?: string;
     }>()
     .notNull()
@@ -358,7 +371,7 @@ export const contactVerificationChallenges = pgTable("contact_verification_chall
 }));
 
 export type ContactVerificationChallenge = typeof contactVerificationChallenges.$inferSelect;
-export type ContactVerificationPurpose = "app_user_reassociation";
+export type ContactVerificationPurpose = "app_user_reassociation" | "date_of_birth_change";
 
 export const appLinkReassociations = pgTable("app_link_reassociations", {
   id: varchar("id", { length: 50 }).primaryKey().default(sql`gen_random_uuid()`),
