@@ -660,15 +660,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           code: "INVALID_DATE_OF_BIRTH",
         });
       }
-      if (req.appName === "befiter_store" && dobInput.value) {
-        return res.status(409).json({
-          error: "Store must submit DOB through the authorized date-of-birth endpoint",
-          code: "DOB_UPDATE_REQUIRES_AUTHORIZED_ENDPOINT",
-        });
-      }
-      if (dobInput.value && req.appName !== "befiter_com") {
+      if (dobInput.value && !isDateOfBirthApp(req.appName)) {
         return res.status(403).json({
-          error: "Only Social may include DOB during new identity creation",
+          error: "Only BeFiter.com and BeFiter.Store may set date of birth",
           code: "APP_NOT_ALLOWED",
         });
       }
@@ -793,15 +787,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           code: "INVALID_DATE_OF_BIRTH",
         });
       }
-      if (req.appName === "befiter_store" && dobInput.value) {
-        return res.status(409).json({
-          error: "Store must submit DOB through the authorized date-of-birth endpoint",
-          code: "DOB_UPDATE_REQUIRES_AUTHORIZED_ENDPOINT",
-        });
-      }
-      if (dobInput.value && req.appName !== "befiter_com") {
+      if (dobInput.value && !isDateOfBirthApp(req.appName)) {
         return res.status(403).json({
-          error: "Only Social may include DOB during new identity creation",
+          error: "Only BeFiter.com and BeFiter.Store may set date of birth",
           code: "APP_NOT_ALLOWED",
         });
       }
@@ -995,13 +983,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (!existing) return res.status(404).json({ error: "Identity not found" });
       const linked = existing.appLinks.some(l => l.appName === req.appName);
       if (!linked) return res.status(403).json({ error: "Forbidden - identity not linked to your application" });
-      const requestedDob = req.body?.dateOfBirth === "" || req.body?.dateOfBirth == null
-        ? null
-        : req.body.dateOfBirth;
-      if (
-        req.body && Object.hasOwn(req.body, "dateOfBirth")
-        && requestedDob !== existing.dateOfBirth
-      ) {
+      const dobInput = validateOptionalDobInput(req.body?.dateOfBirth);
+      if (!dobInput.ok) {
+        return res.status(422).json({
+          error: "dateOfBirth must be a valid YYYY-MM-DD date that is not in the future",
+          code: "INVALID_DATE_OF_BIRTH",
+        });
+      }
+      if (dobInput.value !== undefined && dobInput.value !== existing.dateOfBirth) {
         return res.status(409).json({
           error: "Date of birth must be changed through the authorized date-of-birth endpoint",
           code: "DOB_UPDATE_REQUIRES_AUTHORIZED_ENDPOINT",
@@ -1055,13 +1044,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (!existing || !existing.appLinks.some(link => link.appName === req.appName)) {
         return res.status(403).json({ error: "Forbidden - identity not linked to your application" });
       }
-      const requestedDob = req.body?.dateOfBirth === "" || req.body?.dateOfBirth == null
-        ? null
-        : req.body.dateOfBirth;
-      if (
-        req.body && Object.hasOwn(req.body, "dateOfBirth")
-        && requestedDob !== existing.dateOfBirth
-      ) {
+      const dobInput = validateOptionalDobInput(req.body?.dateOfBirth);
+      if (!dobInput.ok) {
+        return res.status(422).json({
+          error: "dateOfBirth must be a valid YYYY-MM-DD date that is not in the future",
+          code: "INVALID_DATE_OF_BIRTH",
+        });
+      }
+      if (dobInput.value !== undefined && dobInput.value !== existing.dateOfBirth) {
         return res.status(409).json({
           error: "Date of birth must be changed through the authorized date-of-birth endpoint",
           code: "DOB_UPDATE_REQUIRES_AUTHORIZED_ENDPOINT",

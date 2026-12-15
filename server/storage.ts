@@ -614,7 +614,7 @@ export class DatabaseStorage implements IStorage {
             fieldChanged: "dateOfBirth.authorization",
             oldValue: null,
             newValue: JSON.stringify({
-              method: "authenticated_social_login",
+              method: appName === "befiter_store" ? "store_initial_create" : "authenticated_social_login",
               appUserId,
             }),
           },
@@ -762,47 +762,50 @@ export class DatabaseStorage implements IStorage {
     identity: SerializedBefiterIdWithLinks;
     changed: boolean;
   }> {
-    return await transactionWithWebhookWake(async (tx) => {
-      await tx.execute(sql`
-        SELECT ${befiterIds.id}
-        FROM ${befiterIds}
-        WHERE ${befiterIds.id} = ${input.befiterId}
-        FOR UPDATE
-      `);
-      const [existing] = await tx.select().from(befiterIds)
-        .where(eq(befiterIds.id, input.befiterId))
-        .limit(1);
-      if (!existing) {
-        throw new DateOfBirthUpdateError("Identity not found", 404, "IDENTITY_NOT_FOUND");
-      }
+    let conflictToAudit: { existingDob: string | null } | null = null;
+    try {
+      return await transactionWithWebhookWake(async (tx) => {
+        await tx.execute(sql`
+          SELECT ${befiterIds.id}
+          FROM ${befiterIds}
+          WHERE ${befiterIds.id} = ${input.befiterId}
+          FOR UPDATE
+        `);
+        const [existing] = await tx.select().from(befiterIds)
+          .where(eq(befiterIds.id, input.befiterId))
+          .limit(1);
+        if (!existing) {
+          throw new DateOfBirthUpdateError("Identity not found", 404, "IDENTITY_NOT_FOUND");
+        }
 
-      const links = await tx.select().from(appLinks)
-        .where(and(
-          eq(appLinks.befiterId, input.befiterId),
-          eq(appLinks.appName, input.appName),
-        ));
-      if (links.length !== 1 || links[0].appUserId !== input.appUserId) {
-        throw new DateOfBirthUpdateError(
-          "The app user ID does not match the identity's existing application link",
-          403,
-          "APP_LINK_MISMATCH",
-        );
-      }
+        const links = await tx.select().from(appLinks)
+          .where(and(
+            eq(appLinks.befiterId, input.befiterId),
+            eq(appLinks.appName, input.appName),
+          ));
+        if (links.length !== 1 || links[0].appUserId !== input.appUserId) {
+          throw new DateOfBirthUpdateError(
+            "The app user ID does not match the identity's existing application link",
+            403,
+            "APP_LINK_MISMATCH",
+          );
+        }
 
-      if (existing.dateOfBirth === input.dateOfBirth) {
-        return {
-          identity: serializeIdentity({ ...existing, appLinks: await tx.select().from(appLinks).where(eq(appLinks.befiterId, input.befiterId)) }),
-          changed: false,
-        };
-      }
+        if (existing.dateOfBirth === input.dateOfBirth) {
+          return {
+            identity: serializeIdentity({ ...existing, appLinks: await tx.select().from(appLinks).where(eq(appLinks.befiterId, input.befiterId)) }),
+            changed: false,
+          };
+        }
 
-      if (existing.dateOfBirth !== input.expectedDateOfBirth) {
-        throw new DateOfBirthUpdateError(
-          "The stored date of birth changed since the caller reviewed it",
-          409,
-          "DOB_CONFLICT",
-        );
-      }
+        if (existing.dateOfBirth !== input.expectedDateOfBirth) {
+          conflictToAudit = { existingDob: existing.dateOfBirth };
+          throw new DateOfBirthUpdateError(
+            "The stored date of birth changed since the caller reviewed it",
+            409,
+            "DOB_CONFLICT",
+          );
+        }
 
       let authorizationAudit: Record<string, unknown>;
       if (input.appName === "befiter_com") {
@@ -984,6 +987,23 @@ export class DatabaseStorage implements IStorage {
       });
       return { identity, changed: true };
     });
+    } catch (err) {
+      if (conflictToAudit) {
+        await db.insert(identityUpdates).values({
+          befiterId: input.befiterId,
+          appName: input.appName,
+          fieldChanged: "dateOfBirth.conflict",
+          oldValue: conflictToAudit.existingDob,
+          newValue: JSON.stringify({
+            attemptedDateOfBirth: input.dateOfBirth,
+            expectedDateOfBirth: input.expectedDateOfBirth,
+            appUserId: input.appUserId,
+            reason: "DOB_CONFLICT",
+          }),
+        });
+      }
+      throw err;
+    }
   }
 
   async adminUpdateIdentity(befiterId: string, data: Partial<BefiterId>, adminUsername: string): Promise<SerializedBefiterIdWithLinks> {

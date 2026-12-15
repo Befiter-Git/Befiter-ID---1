@@ -36,10 +36,13 @@ export function isChannelConfigured(destination: WebhookDestination): boolean {
   return Boolean(cfg.url && cfg.secret);
 }
 
-function sign(body: string, secret: string): { ts: string; sig: string; header: string } {
-  const ts = Math.floor(Date.now() / 1000).toString();
+export function signWebhookPayload(body: string, secret: string, ts = Math.floor(Date.now() / 1000).toString()): { ts: string; sig: string; header: string } {
   const sig = createHmac("sha256", secret).update(`${ts}.${body}`).digest("hex");
   return { ts, sig, header: `v1,t=${ts},sig=${sig}` };
+}
+
+function sign(body: string, secret: string): { ts: string; sig: string; header: string } {
+  return signWebhookPayload(body, secret);
 }
 
 async function deliverOne(event: WebhookEvent): Promise<void> {
