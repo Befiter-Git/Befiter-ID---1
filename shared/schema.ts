@@ -333,9 +333,9 @@ export const contactVerifications = pgTable("contact_verifications", {
   verifiedByApp: text("verified_by_app").notNull(),
   verificationContext: jsonb("verification_context")
     .$type<{
-      method: "email_otp" | "phone_otp" | "whatsapp_otp";
+      method: "email_otp" | "phone_otp";
       reference?: string;
-      purpose?: "app_user_reassociation" | "date_of_birth_change";
+      purpose?: "app_user_reassociation";
       subjectAppUserId?: string;
     }>()
     .notNull()
@@ -371,7 +371,7 @@ export const contactVerificationChallenges = pgTable("contact_verification_chall
 }));
 
 export type ContactVerificationChallenge = typeof contactVerificationChallenges.$inferSelect;
-export type ContactVerificationPurpose = "app_user_reassociation" | "date_of_birth_change";
+export type ContactVerificationPurpose = "app_user_reassociation";
 
 export const appLinkReassociations = pgTable("app_link_reassociations", {
   id: varchar("id", { length: 50 }).primaryKey().default(sql`gen_random_uuid()`),

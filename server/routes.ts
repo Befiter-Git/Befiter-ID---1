@@ -31,7 +31,6 @@ import { readRateLimiter, writeRateLimiter, adminLoginLimiter, apiError } from "
 import { normalisePhone } from "./phone-utils";
 import { insertBefiterIdSchema, updateBefiterIdSchema, patchBefiterIdSchema, upsertBefiterIdSchema, insertLeadSchema, patchLeadSchema, isValidDateOfBirth } from "@shared/schema";
 import {
-  DATE_OF_BIRTH_CHANGE_TTL_MS,
   DateOfBirthUpdateError,
   dateOfBirthUpdateRequestSchema,
   isDateOfBirthApp,
@@ -42,9 +41,9 @@ const contactVerificationRequestSchema = z.object({
   contactType: z.enum(["email", "phone"]),
   contactValue: z.string().trim().min(1).max(254),
   context: z.object({
-    method: z.enum(["email_otp", "phone_otp", "whatsapp_otp"]),
+    method: z.enum(["email_otp", "phone_otp"]),
     reference: z.string().trim().min(1).max(128).optional(),
-    purpose: z.enum(["app_user_reassociation", "date_of_birth_change"]).optional(),
+    purpose: z.literal("app_user_reassociation").optional(),
     subjectAppUserId: z.string().trim().min(1).max(200).optional(),
   }).strict(),
 }).strict().superRefine((request, ctx) => {
@@ -72,7 +71,7 @@ const contactVerificationRequestSchema = z.object({
   }
   const methodMatchesContact = request.contactType === "email"
     ? request.context.method === "email_otp"
-    : request.context.method === "phone_otp" || request.context.method === "whatsapp_otp";
+    : request.context.method === "phone_otp";
   if (!methodMatchesContact) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -403,31 +402,15 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           code: "APP_NOT_ALLOWED",
         });
       }
-      if (
-        context.purpose === "date_of_birth_change"
-        && req.appName !== "befiter_com"
-      ) {
-        return res.status(403).json({
-          error: "Only BeFiter.com may create date-of-birth change attestations",
-          code: "APP_NOT_ALLOWED",
-        });
-      }
       const methodMatchesContact = contactType === "email"
         ? context.method === "email_otp"
-        : context.method === "phone_otp" || context.method === "whatsapp_otp";
+        : context.method === "phone_otp";
       if (!methodMatchesContact) {
         return res.status(422).json({
           error: "Verification method does not match contact type",
           code: "VERIFICATION_METHOD_MISMATCH",
         });
       }
-      if (context.purpose === "date_of_birth_change" && context.method !== "email_otp" && context.method !== "whatsapp_otp") {
-        return res.status(422).json({
-          error: "Changing an existing date of birth requires email or WhatsApp OTP",
-          code: "DOB_OTP_METHOD_NOT_ALLOWED",
-        });
-      }
-
       let contactValue: string;
       if (contactType === "email") {
         contactValue = parsed.data.contactValue.toLowerCase();
@@ -443,18 +426,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
 
       try {
-        if (context.purpose === "date_of_birth_change") {
-          const linkedIdentity = await storage.lookupByAppUserId(
-            req.appName!,
-            context.subjectAppUserId!,
-          );
-          if (linkedIdentity?.id !== req.params.befiterId) {
-            return res.status(403).json({
-              error: "The Social user ID is not linked to this identity",
-              code: "APP_LINK_MISMATCH",
-            });
-          }
-        }
         const result = await storage.recordContactVerification({
           befiterId: req.params.befiterId as string,
           contactType,
@@ -471,20 +442,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
             context: result.verification.verificationContext,
           },
           ...(result.challenge ? {
-            [result.challenge.purpose === "date_of_birth_change"
-              ? "date_of_birth_attestation"
-              : "reassociation_attestation"]: {
+            reassociation_attestation: {
               reference: result.challenge.reference,
               purpose: result.challenge.purpose,
               subject_app_user_id: result.challenge.subjectAppUserId,
               verified_at: result.challenge.verifiedAt.toISOString(),
-              expires_at: new Date(
-                result.challenge.verifiedAt.getTime() + (
-                  result.challenge.purpose === "date_of_birth_change"
-                    ? DATE_OF_BIRTH_CHANGE_TTL_MS
-                    : APP_USER_REASSOCIATION_TTL_MS
-                ),
-              ).toISOString(),
+              expires_at: new Date(result.challenge.verifiedAt.getTime() + APP_USER_REASSOCIATION_TTL_MS).toISOString(),
             },
           } : {}),
         });
@@ -533,25 +496,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           details: parsed.error.flatten(),
         });
       }
-      if (req.appName === "befiter_store" && !parsed.data.storeAuthorization) {
-        return res.status(403).json({
-          error: "Store must submit its server-side authorization context",
-          code: "STORE_AUTHORIZATION_REQUIRED",
-        });
-      }
-      if (req.appName === "befiter_com" && parsed.data.storeAuthorization) {
-        return res.status(400).json({
-          error: "Store authorization context is not valid for BeFiter.com",
-          code: "VALIDATION_FAILED",
-        });
-      }
-      if (req.appName === "befiter_store" && parsed.data.attestationReference) {
-        return res.status(400).json({
-          error: "Social OTP attestations are not valid for Store updates",
-          code: "VALIDATION_FAILED",
-        });
-      }
-
       try {
         const result = await storage.updateDateOfBirth({
           befiterId: req.params.befiterId as string,
@@ -559,8 +503,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           appUserId: parsed.data.appUserId,
           dateOfBirth: parsed.data.dateOfBirth,
           expectedDateOfBirth: parsed.data.expectedDateOfBirth,
-          attestationReference: parsed.data.attestationReference,
-          storeAuthorization: parsed.data.storeAuthorization,
         });
         return res.json({
           changed: result.changed,

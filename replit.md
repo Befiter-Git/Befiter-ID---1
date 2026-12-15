@@ -41,6 +41,7 @@ All require `x-api-key` header:
 |--------|------|---------|
 | GET | `/api/identity/lookup` | Looks up email/phone, rejects conflicting matches, returns `matched_by`, `linked`, and caller-specific current-contact verification status; pass `appUserId` to auto-link on the spot |
 | POST | `/api/identity/:id/contact-verifications` | Server-to-server OTP attestation for an exact current email or phone; can issue a short-lived, single-use reassociation proof |
+| POST | `/api/identity/:id/date-of-birth` | Updates central DOB from an authenticated Store or Social backend, with validation and stale-value conflict protection |
 | POST | `/api/identity/:id/reassociate-app-user` | Replaces an existing BeFiter.com Social user association after a bound OTP attestation |
 | POST | `/api/identity/create` | Smart upsert by email: 201 if new, 200 if existing; updates phone if changed |
 | PUT | `/api/identity/upsert` | Idempotent upsert: looks up by appUserId→email→phone→create; auto-links calling app on email/phone match; returns `matched_by` + identity; 201 on create, 200 on match |
@@ -169,37 +170,34 @@ Content-Type: application/json
 }
 ```
 
-Use `phone` with `phone_otp` for phone verification. For BeFiter.com DOB changes, use `whatsapp_otp` for WhatsApp phone verification. Email is trimmed/lowercased and phone is normalized before the service checks it against the identity's current contact. A mismatch returns `409 CONTACT_MISMATCH`; browser-origin requests are rejected. The app identity is taken from the API key, never from the request body.
+Use `phone` with `phone_otp` for phone verification. Email is trimmed/lowercased and phone is normalized before the service checks it against the identity's current contact. A mismatch returns `409 CONTACT_MISMATCH`; browser-origin requests are rejected. The app identity is taken from the API key, never from the request body.
 
 Lookup returns `contact_verification.email` and `.phone`, each with `verified`, `verified_by_app`, and `verified_at`. Status is scoped to the calling app. Existing identities start unverified, and changing a contact invalidates its previous attestations. The API key must remain on the app backend; matching contact text or linking an app does not create verification status.
 
 ### Date-of-birth updates
 
-Use the authenticated server-to-server endpoint `POST /api/identity/:befiterId/date-of-birth` with `appUserId`, a valid past-or-today `dateOfBirth` (`YYYY-MM-DD`), and `expectedDateOfBirth` (the value last read, or `null` when missing). The ID must already have exactly one app link whose `appUserId` matches. A stale expected value returns `409 DOB_CONFLICT`; blank values are rejected and cannot clear DOB.
+Call the authenticated server-to-server endpoint `POST /api/identity/:befiterId/date-of-birth` with `appUserId`, a valid past-or-today `dateOfBirth` (`YYYY-MM-DD`), and `expectedDateOfBirth` (the value last read, or `null` when missing). The ID must already have exactly one app link whose `appUserId` matches. A stale expected value returns `409 DOB_CONFLICT`; blank values are rejected and cannot clear DOB. The application identity is determined by the API key. BeFiter.id does not run a second OTP flow or re-check application user roles.
 
-- BeFiter.com may set a missing DOB after its backend has authenticated the user. Changing an existing DOB requires a fresh `date_of_birth_change` contact-verification attestation, bound to the same identity and Social user ID, using email OTP or WhatsApp OTP. The proof expires after 10 minutes and is single-use.
-- BeFiter.Store must send a server-side `storeAuthorization` context. CRM Super Admin context uses `actorRole: "crm_super_admin"` and an authorization reference. Brand Super Admin context uses `actorRole: "brand_super_admin"`, its brand ID, and an OTP reference. Store remains responsible for enforcing its admin permissions, OTP, and brand scope before calling this endpoint; the ID service trusts the authenticated Store backend.
+- BeFiter.com enforces login and its DOB policy before calling this endpoint: first-time DOB entry after login needs no OTP; changing an existing DOB requires email or WhatsApp OTP.
+- BeFiter.Store enforces its Super Admin permissions and brand scope before calling this endpoint. Brand Super Admin must complete OTP; CRM Super Admin follows the agreed no-OTP exception.
 - Initial identity creation (`POST /api/identity/create` and `PUT /api/identity/upsert` when no existing identity matches) may include a valid `dateOfBirth` from `befiter_com` or `befiter_store`. Existing DOB changes through generic APIs (`create`, `upsert`, `PUT`, `PATCH`) and the admin profile editor are blocked (`409 DOB_UPDATE_REQUIRES_AUTHORIZED_ENDPOINT`) so they cannot bypass this policy; blank/null DOB values on generic updates are ignored and never clear an existing DOB.
-- Successful changes write the prior and new DOB plus an adjacent authorization-context audit entry, then enqueue a signed `identity.updated` webhook. The event includes `data.befiter_id`, `data.dateOfBirth`, and the canonical `data.identity.dateOfBirth`.
+- Successful changes write the prior and new DOB plus the authenticated source app and app user ID to the audit log, then enqueue signed `identity.updated` webhooks. Events include `data.befiter_id`, `data.dateOfBirth`, and the canonical `data.identity.dateOfBirth`.
 
-For a Social change, first call the existing contact-verification endpoint after Social verifies the member's current email or WhatsApp OTP, setting `context.purpose` to `date_of_birth_change`, `context.subjectAppUserId` to the linked Social ID, and a unique reference of at least 32 characters. Then pass the returned attestation reference to the DOB endpoint. For first-time Social entry, no OTP attestation is required.
+Example request after Store or Social has applied its own authorization rules:
 
-Social OTP attestation request:
+```http
+POST /api/identity/<befiterId>/date-of-birth
+x-api-key: <Store or Social server-side key>
+Content-Type: application/json
+```
 
 ```json
 {
-  "contactType": "email",
-  "contactValue": "member@example.test",
-  "context": {
-    "method": "email_otp",
-    "reference": "a-unique-reference-with-at-least-32-characters",
-    "purpose": "date_of_birth_change",
-    "subjectAppUserId": "social-user-123"
-  }
+  "appUserId": "app-user-123",
+  "dateOfBirth": "1990-04-12",
+  "expectedDateOfBirth": null
 }
 ```
-
-Then send `appUserId`, `dateOfBirth`, `expectedDateOfBirth`, and the returned `date_of_birth_attestation.reference` to the DOB endpoint. Store sends those first three fields plus `storeAuthorization`, for example `{ "actorRole": "brand_super_admin", "authorizationReference": "store-audit-ref", "brandId": "brand-123", "otpReference": "store-otp-ref" }`; CRM uses `actorRole: "crm_super_admin"` and `authorizationReference` without brand/OTP fields.
 
 ### BeFiter.com returning-user reassociation
 

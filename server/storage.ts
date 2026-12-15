@@ -13,9 +13,7 @@ import {
   type AppLinkReassociation,
 } from "@shared/schema";
 import {
-  DATE_OF_BIRTH_CHANGE_TTL_MS,
   DateOfBirthUpdateError,
-  socialDobChangeRequiresOtp,
   type DateOfBirthApp,
 } from "./date-of-birth";
 import { normalizeWebhookTimestamp } from "./webhook-schedule";
@@ -327,21 +325,12 @@ export interface CreateOrUpdateOptions {
   rejectedEmailAtIntake?: string | null;
 }
 
-export interface DateOfBirthStoreAuthorization {
-  actorRole: "crm_super_admin" | "brand_super_admin";
-  authorizationReference: string;
-  brandId?: string;
-  otpReference?: string;
-}
-
 export interface DateOfBirthUpdateInput {
   befiterId: string;
   appName: DateOfBirthApp;
   appUserId: string;
   dateOfBirth: string;
   expectedDateOfBirth: string | null;
-  attestationReference?: string;
-  storeAuthorization?: DateOfBirthStoreAuthorization;
 }
 
 export interface IStorage {
@@ -807,151 +796,6 @@ export class DatabaseStorage implements IStorage {
           );
         }
 
-      let authorizationAudit: Record<string, unknown>;
-      if (input.appName === "befiter_com") {
-        if (!socialDobChangeRequiresOtp(input.appName, existing.dateOfBirth, input.dateOfBirth)) {
-          authorizationAudit = {
-            method: "authenticated_social_login",
-            appUserId: input.appUserId,
-          };
-        } else {
-          const reference = input.attestationReference;
-          if (!reference) {
-            throw new DateOfBirthUpdateError(
-              "A fresh email or WhatsApp OTP attestation is required to change an existing date of birth",
-              403,
-              "DOB_OTP_REQUIRED",
-            );
-          }
-
-          await tx.execute(sql`
-            SELECT ${contactVerificationChallenges.id}
-            FROM ${contactVerificationChallenges}
-            WHERE ${contactVerificationChallenges.reference} = ${reference}
-            FOR UPDATE
-          `);
-          const [challenge] = await tx.select().from(contactVerificationChallenges)
-            .where(eq(contactVerificationChallenges.reference, reference))
-            .limit(1);
-          if (!challenge) {
-            throw new DateOfBirthUpdateError(
-              "A matching date-of-birth change attestation was not found",
-              403,
-              "DOB_ATTESTATION_INVALID",
-            );
-          }
-          if (challenge.consumedAt) {
-            throw new DateOfBirthUpdateError(
-              "This date-of-birth change attestation has already been used",
-              409,
-              "DOB_ATTESTATION_USED",
-            );
-          }
-          if (challenge.invalidatedAt) {
-            throw new DateOfBirthUpdateError(
-              "This date-of-birth change attestation is no longer valid",
-              409,
-              "DOB_ATTESTATION_INVALIDATED",
-            );
-          }
-          if (
-            challenge.befiterId !== input.befiterId
-            || challenge.verifiedByApp !== input.appName
-            || challenge.purpose !== "date_of_birth_change"
-            || challenge.subjectAppUserId !== input.appUserId
-          ) {
-            throw new DateOfBirthUpdateError(
-              "The OTP attestation is not bound to this identity and Social account",
-              403,
-              "DOB_ATTESTATION_BINDING_MISMATCH",
-            );
-          }
-          const ageMs = Date.now() - challenge.verifiedAt.getTime();
-          if (ageMs < 0 || ageMs > DATE_OF_BIRTH_CHANGE_TTL_MS) {
-            throw new DateOfBirthUpdateError(
-              "The OTP attestation has expired",
-              409,
-              "DOB_ATTESTATION_EXPIRED",
-            );
-          }
-
-          const attestedContact = challenge.contactType === "email"
-            ? challenge.contactValue.trim().toLowerCase()
-            : challenge.contactValue;
-          const currentContact = challenge.contactType === "email"
-            ? existing.email.trim().toLowerCase()
-            : existing.currentPhone;
-          if (attestedContact !== currentContact) {
-            throw new DateOfBirthUpdateError(
-              "The verified contact no longer matches the identity",
-              409,
-              "CONTACT_MISMATCH",
-            );
-          }
-
-          const [verification] = await tx.select().from(contactVerifications)
-            .where(and(
-              eq(contactVerifications.befiterId, input.befiterId),
-              eq(contactVerifications.contactType, challenge.contactType),
-              eq(contactVerifications.contactValue, challenge.contactValue),
-              eq(contactVerifications.verifiedByApp, input.appName),
-              isNull(contactVerifications.invalidatedAt),
-            ))
-            .limit(1);
-          const method = verification?.verificationContext?.method;
-          const methodMatchesContact = challenge.contactType === "email"
-            ? method === "email_otp"
-            : method === "whatsapp_otp";
-          if (!methodMatchesContact) {
-            throw new DateOfBirthUpdateError(
-              "Changing an existing date of birth requires email or WhatsApp OTP",
-              403,
-              "DOB_OTP_METHOD_NOT_ALLOWED",
-            );
-          }
-
-          const [consumed] = await tx.update(contactVerificationChallenges)
-            .set({ consumedAt: new Date() })
-            .where(and(
-              eq(contactVerificationChallenges.reference, reference),
-              isNull(contactVerificationChallenges.consumedAt),
-              isNull(contactVerificationChallenges.invalidatedAt),
-            ))
-            .returning({ id: contactVerificationChallenges.id });
-          if (!consumed) {
-            throw new DateOfBirthUpdateError(
-              "This date-of-birth change attestation has already been used",
-              409,
-              "DOB_ATTESTATION_USED",
-            );
-          }
-          authorizationAudit = {
-            method,
-            reference,
-            subjectAppUserId: input.appUserId,
-            verifiedAt: challenge.verifiedAt.toISOString(),
-          };
-        }
-      } else {
-        if (!input.storeAuthorization) {
-          throw new DateOfBirthUpdateError(
-            "Store must submit its server-side authorization context",
-            403,
-            "STORE_AUTHORIZATION_REQUIRED",
-          );
-        }
-        authorizationAudit = {
-          method: input.storeAuthorization.actorRole === "crm_super_admin"
-            ? "crm_super_admin"
-            : "brand_super_admin_otp",
-          actorRole: input.storeAuthorization.actorRole,
-          authorizationReference: input.storeAuthorization.authorizationReference,
-          ...(input.storeAuthorization.brandId ? { brandId: input.storeAuthorization.brandId } : {}),
-          ...(input.storeAuthorization.otpReference ? { otpReference: input.storeAuthorization.otpReference } : {}),
-          appUserId: input.appUserId,
-        };
-      }
-
       await tx.update(befiterIds)
         .set({ dateOfBirth: input.dateOfBirth, updatedAt: new Date() })
         .where(eq(befiterIds.id, input.befiterId));
@@ -968,7 +812,10 @@ export class DatabaseStorage implements IStorage {
           appName: input.appName,
           fieldChanged: "dateOfBirth.authorization",
           oldValue: null,
-          newValue: JSON.stringify(authorizationAudit),
+          newValue: JSON.stringify({
+            method: "authenticated_application_backend",
+            appUserId: input.appUserId,
+          }),
         },
       ]);
 
@@ -988,12 +835,13 @@ export class DatabaseStorage implements IStorage {
       return { identity, changed: true };
     });
     } catch (err) {
-      if (conflictToAudit) {
+      const conflict = conflictToAudit as { existingDob: string | null } | null;
+      if (conflict) {
         await db.insert(identityUpdates).values({
           befiterId: input.befiterId,
           appName: input.appName,
           fieldChanged: "dateOfBirth.conflict",
-          oldValue: conflictToAudit.existingDob,
+          oldValue: conflict.existingDob,
           newValue: JSON.stringify({
             attemptedDateOfBirth: input.dateOfBirth,
             expectedDateOfBirth: input.expectedDateOfBirth,

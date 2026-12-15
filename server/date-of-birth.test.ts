@@ -18,10 +18,8 @@ import {
 import { db, pool } from "./db";
 import { registerRoutes } from "./routes";
 import {
-  DATE_OF_BIRTH_CHANGE_TTL_MS,
   dateOfBirthUpdateRequestSchema,
   isDateOfBirthApp,
-  socialDobChangeRequiresOtp,
 } from "./date-of-birth";
 import { signWebhookPayload } from "./webhook-publisher";
 import { normalizeWebhookTimestamp } from "./webhook-schedule";
@@ -44,15 +42,7 @@ test("only Store and Social are allowed DOB writers", () => {
   assert.equal(isDateOfBirthApp(undefined), false);
 });
 
-test("Social requires a fresh OTP only when changing an existing DOB", () => {
-  assert.equal(socialDobChangeRequiresOtp("befiter_com", null, "1990-01-01"), false);
-  assert.equal(socialDobChangeRequiresOtp("befiter_com", "1990-01-01", "1990-01-01"), false);
-  assert.equal(socialDobChangeRequiresOtp("befiter_com", "1990-01-01", "1991-01-01"), true);
-  assert.equal(socialDobChangeRequiresOtp("befiter_store", "1990-01-01", "1991-01-01"), false);
-  assert.equal(DATE_OF_BIRTH_CHANGE_TTL_MS, 10 * 60 * 1000);
-});
-
-test("DOB update contract requires a compare-and-set value and rejects client OTP claims", () => {
+test("DOB update contract requires a compare-and-set value and stays minimal", () => {
   const base = {
     appUserId: "social-user-1",
     dateOfBirth: "1990-01-01",
@@ -68,40 +58,8 @@ test("DOB update contract requires a compare-and-set value and rejects client OT
     dateOfBirth: "",
   }).success, false);
   assert.equal(dateOfBirthUpdateRequestSchema.safeParse({
-    ...base,
-    otpVerified: true,
-  }).success, false);
-});
-
-test("Store audit context distinguishes CRM approval from brand OTP approval", () => {
-  const base = {
-    appUserId: "store-user-1",
-    dateOfBirth: "1990-01-01",
-    expectedDateOfBirth: null,
-  };
-  assert.equal(dateOfBirthUpdateRequestSchema.safeParse({
-    ...base,
-    storeAuthorization: {
-      actorRole: "crm_super_admin",
-      authorizationReference: "crm-audit-123456",
-    },
-  }).success, true);
-  assert.equal(dateOfBirthUpdateRequestSchema.safeParse({
-    ...base,
-    storeAuthorization: {
-      actorRole: "brand_super_admin",
-      authorizationReference: "brand-audit-123456",
-      brandId: "brand-1",
-      otpReference: "otp-audit-123456",
-    },
-  }).success, true);
-  assert.equal(dateOfBirthUpdateRequestSchema.safeParse({
-    ...base,
-    storeAuthorization: {
-      actorRole: "brand_super_admin",
-      authorizationReference: "brand-audit-123456",
-      brandId: "brand-1",
-    },
+    dateOfBirth: base.dateOfBirth,
+    expectedDateOfBirth: base.expectedDateOfBirth,
   }).success, false);
 });
 
@@ -251,103 +209,31 @@ test("end-to-end DOB workflow: Social, Store, unauthorized callers, validation, 
     assert.equal(bypassPatchRes.status, 409);
     assert.equal(bypassPatchRes.json.code, "DOB_UPDATE_REQUIRES_AUTHORIZED_ENDPOINT");
 
-    // 8. Existing DOB change from Social WITHOUT OTP is rejected
-    const noOtpRes = await apiRequest("POST", `/api/identity/${befiterId}/date-of-birth`, socialKey, {
-      appUserId: socialUserId,
-      dateOfBirth: "1992-05-15",
-      expectedDateOfBirth: "1991-04-12",
-    });
-    assert.equal(noOtpRes.status, 403);
-    assert.equal(noOtpRes.json.code, "DOB_OTP_REQUIRED");
-
-    // 9. Conflict: stale expectedDateOfBirth is rejected and logged in audit history
+    // 8. A stale expected value is rejected and logged; the stored DOB is not overwritten
     const conflictRes = await apiRequest("POST", `/api/identity/${befiterId}/date-of-birth`, storeKey, {
       appUserId: storeUserId,
       dateOfBirth: "1993-06-20",
       expectedDateOfBirth: "1980-01-01",
-      storeAuthorization: {
-        actorRole: "crm_super_admin",
-        authorizationReference: `crm-conflict-${runId}`,
-      },
     });
     assert.equal(conflictRes.status, 409);
     assert.equal(conflictRes.json.code, "DOB_CONFLICT");
 
-    // 10. Existing DOB change from Social WITH verified email OTP succeeds and consumes attestation
-    const emailOtpRef = `dob-email-otp-${randomUUID()}`;
-    const emailAttestRes = await apiRequest("POST", `/api/identity/${befiterId}/contact-verifications`, socialKey, {
-      contactType: "email",
-      contactValue: email,
-      context: {
-        method: "email_otp",
-        reference: emailOtpRef,
-        purpose: "date_of_birth_change",
-        subjectAppUserId: socialUserId,
-      },
-    });
-    assert.equal(emailAttestRes.status, 201);
-    assert.equal(emailAttestRes.json.date_of_birth_attestation.reference, emailOtpRef);
-
-    const socialEmailChangeRes = await apiRequest("POST", `/api/identity/${befiterId}/date-of-birth`, socialKey, {
+    // 9. Social updates an existing DOB after applying its own OTP policy.
+    // BeFiter.id trusts the authenticated Social backend and does not ask for OTP evidence.
+    const socialChangeRes = await apiRequest("POST", `/api/identity/${befiterId}/date-of-birth`, socialKey, {
       appUserId: socialUserId,
       dateOfBirth: "1992-05-15",
       expectedDateOfBirth: "1991-04-12",
-      attestationReference: emailOtpRef,
     });
-    assert.equal(socialEmailChangeRes.status, 200);
-    assert.equal(socialEmailChangeRes.json.changed, true);
-    assert.equal(socialEmailChangeRes.json.identity.dateOfBirth, "1992-05-15");
+    assert.equal(socialChangeRes.status, 200);
+    assert.equal(socialChangeRes.json.changed, true);
+    assert.equal(socialChangeRes.json.identity.dateOfBirth, "1992-05-15");
 
-    // Replay of consumed OTP attestation is rejected
-    const replayRes = await apiRequest("POST", `/api/identity/${befiterId}/date-of-birth`, socialKey, {
-      appUserId: socialUserId,
-      dateOfBirth: "1993-01-01",
-      expectedDateOfBirth: "1992-05-15",
-      attestationReference: emailOtpRef,
-    });
-    assert.equal(replayRes.status, 409);
-    assert.equal(replayRes.json.code, "DOB_ATTESTATION_USED");
-
-    // 11. Existing DOB change from Social WITH verified WhatsApp OTP succeeds
-    const waOtpRef = `dob-whatsapp-otp-${randomUUID()}`;
-    const waAttestRes = await apiRequest("POST", `/api/identity/${befiterId}/contact-verifications`, socialKey, {
-      contactType: "phone",
-      contactValue: phone,
-      context: {
-        method: "whatsapp_otp",
-        reference: waOtpRef,
-        purpose: "date_of_birth_change",
-        subjectAppUserId: socialUserId,
-      },
-    });
-    assert.equal(waAttestRes.status, 201);
-
-    const socialWaChangeRes = await apiRequest("POST", `/api/identity/${befiterId}/date-of-birth`, socialKey, {
-      appUserId: socialUserId,
-      dateOfBirth: "1992-08-20",
-      expectedDateOfBirth: "1992-05-15",
-      attestationReference: waOtpRef,
-    });
-    assert.equal(socialWaChangeRes.status, 200);
-    assert.equal(socialWaChangeRes.json.identity.dateOfBirth, "1992-08-20");
-
-    // 12. Store updates: CRM Super Admin (no OTP) and Brand Super Admin (with OTP + brandId)
-    const storeNoAuthRes = await apiRequest("POST", `/api/identity/${befiterId}/date-of-birth`, storeKey, {
-      appUserId: storeUserId,
-      dateOfBirth: "1990-03-10",
-      expectedDateOfBirth: "1992-08-20",
-    });
-    assert.equal(storeNoAuthRes.status, 403);
-    assert.equal(storeNoAuthRes.json.code, "STORE_AUTHORIZATION_REQUIRED");
-
+    // 10. Store enforces its own roles; the ID endpoint needs no role or OTP payload.
     const storeCrmRes = await apiRequest("POST", `/api/identity/${befiterId}/date-of-birth`, storeKey, {
       appUserId: storeUserId,
       dateOfBirth: "1990-03-10",
-      expectedDateOfBirth: "1992-08-20",
-      storeAuthorization: {
-        actorRole: "crm_super_admin",
-        authorizationReference: `crm-auth-${runId}`,
-      },
+      expectedDateOfBirth: "1992-05-15",
     });
     assert.equal(storeCrmRes.status, 200);
     assert.equal(storeCrmRes.json.identity.dateOfBirth, "1990-03-10");
@@ -356,22 +242,16 @@ test("end-to-end DOB workflow: Social, Store, unauthorized callers, validation, 
       appUserId: storeUserId,
       dateOfBirth: "1990-09-25",
       expectedDateOfBirth: "1990-03-10",
-      storeAuthorization: {
-        actorRole: "brand_super_admin",
-        authorizationReference: `brand-auth-${runId}`,
-        brandId: "brand-42",
-        otpReference: `brand-otp-${runId}`,
-      },
     });
     assert.equal(storeBrandRes.status, 200);
     assert.equal(storeBrandRes.json.identity.dateOfBirth, "1990-09-25");
 
-    // 13. Audit history includes Social, Store, authorization context, and conflict record
+    // 11. Audit history identifies the authenticated source app and preserves conflicts
     const auditRows = await db.select().from(identityUpdates)
       .where(eq(identityUpdates.befiterId, befiterId));
     assert.ok(auditRows.some(r => r.appName === "befiter_com" && r.fieldChanged === "dateOfBirth" && r.newValue === "1991-04-12"));
-    assert.ok(auditRows.some(r => r.appName === "befiter_com" && r.fieldChanged === "dateOfBirth.authorization" && r.newValue?.includes("whatsapp_otp")));
-    assert.ok(auditRows.some(r => r.appName === "befiter_store" && r.fieldChanged === "dateOfBirth.authorization" && r.newValue?.includes("brand_super_admin_otp")));
+    assert.ok(auditRows.some(r => r.appName === "befiter_com" && r.fieldChanged === "dateOfBirth.authorization" && r.newValue?.includes("authenticated_application_backend")));
+    assert.ok(auditRows.some(r => r.appName === "befiter_store" && r.fieldChanged === "dateOfBirth.authorization" && r.newValue?.includes(storeUserId)));
     assert.ok(auditRows.some(r => r.appName === "befiter_store" && r.fieldChanged === "dateOfBirth.conflict" && r.oldValue === "1991-04-12"));
 
     // 14. Signed webhook delivery & exact BeFiter ID matching for Store
