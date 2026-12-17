@@ -5,8 +5,11 @@ const COHORT_SIZE = 766;
 const STORE_LINKS = 727;
 const SOCIAL_LINKS = 401;
 const LEGACY_SOCIAL_ALIAS = "(01/12/26) befiter.com";
-const LEGACY_ALIAS_LINKS = 71;
+const LEGACY_ALIAS_LINKS = 73;
 const MULTI_LINK_IDENTITIES = 377;
+const IDENTITIES_WITH_BOTH_SOCIAL_NAMES = 60;
+const LEGACY_ONLY_SOCIAL_IDENTITIES = 13;
+const IDENTITIES_WITH_STORE_AND_SOCIAL = 375;
 
 type SyntheticIdentity = {
   id: string;
@@ -16,20 +19,24 @@ type SyntheticIdentity = {
 function buildSyntheticCohort(): SyntheticIdentity[] {
   const cohort = Array.from({ length: COHORT_SIZE }, (_, index) => ({
     id: `synthetic-identity-${String(index + 1).padStart(4, "0")}`,
-    appLinks: index < STORE_LINKS ? ["befiter_store"] : ["befiter_com"],
+    appLinks: [] as string[],
   }));
+  let index = 0;
+  const add = (...appNames: string[]) => {
+    cohort[index].appLinks.push(...appNames);
+    index += 1;
+  };
 
-  // 377 identities receive one additional app link. The first 56 receive a
-  // third link, giving 766 identities and 1,199 links, matching the aggregate
-  // production snapshot without copying any production identity data.
-  for (let index = 0; index < MULTI_LINK_IDENTITIES; index += 1) {
-    cohort[index].appLinks.push(
-      index < LEGACY_ALIAS_LINKS ? LEGACY_SOCIAL_ALIAS : "befiter_com",
-    );
-  }
-  for (let index = 0; index < 56; index += 1) {
-    cohort[index].appLinks.push("befiter_com");
-  }
+  // Recreate the confirmed aggregate shape using synthetic IDs only:
+  // 352 Store-only, 375 Store+Social, and 39 Social-only identities.
+  for (let i = 0; i < 352; i += 1) add("befiter_store");
+  for (let i = 0; i < 304; i += 1) add("befiter_store", "befiter_com");
+  for (let i = 0; i < 58; i += 1) add("befiter_store", "befiter_com", LEGACY_SOCIAL_ALIAS);
+  for (let i = 0; i < 13; i += 1) add("befiter_store", LEGACY_SOCIAL_ALIAS);
+  for (let i = 0; i < 2; i += 1) add("befiter_com", LEGACY_SOCIAL_ALIAS);
+  for (let i = 0; i < 37; i += 1) add("befiter_com");
+
+  assert.equal(index, COHORT_SIZE);
   return cohort;
 }
 
@@ -37,12 +44,21 @@ function validateCohort(cohort: SyntheticIdentity[]): Record<string, number> {
   const appLinks: Record<string, number> = {};
   let multiLinkIdentities = 0;
   let identitiesWithoutLinks = 0;
+  let identitiesWithBothSocialNames = 0;
+  let legacyOnlySocialIdentities = 0;
+  let identitiesWithStoreAndSocial = 0;
 
   for (const identity of cohort) {
     if (identity.appLinks.length === 0) identitiesWithoutLinks += 1;
     if (identity.appLinks.length > 1) multiLinkIdentities += 1;
     assert.equal(new Set(identity.appLinks).size, identity.appLinks.length, "duplicate app link on fixture");
     for (const appName of identity.appLinks) appLinks[appName] = (appLinks[appName] ?? 0) + 1;
+    const hasStore = identity.appLinks.includes("befiter_store");
+    const hasSocial = identity.appLinks.includes("befiter_com");
+    const hasLegacySocial = identity.appLinks.includes(LEGACY_SOCIAL_ALIAS);
+    if (hasSocial && hasLegacySocial) identitiesWithBothSocialNames += 1;
+    if (hasLegacySocial && !hasSocial) legacyOnlySocialIdentities += 1;
+    if (hasStore && (hasSocial || hasLegacySocial)) identitiesWithStoreAndSocial += 1;
   }
 
   assert.equal(cohort.length, COHORT_SIZE);
@@ -51,7 +67,10 @@ function validateCohort(cohort: SyntheticIdentity[]): Record<string, number> {
   assert.equal(appLinks.befiter_store, STORE_LINKS);
   assert.equal(appLinks.befiter_com, SOCIAL_LINKS);
   assert.equal(appLinks[LEGACY_SOCIAL_ALIAS], LEGACY_ALIAS_LINKS);
-  assert.equal(Object.values(appLinks).reduce((sum, count) => sum + count, 0), 1199);
+  assert.equal(Object.values(appLinks).reduce((sum, count) => sum + count, 0), 1201);
+  assert.equal(identitiesWithBothSocialNames, IDENTITIES_WITH_BOTH_SOCIAL_NAMES);
+  assert.equal(legacyOnlySocialIdentities, LEGACY_ONLY_SOCIAL_IDENTITIES);
+  assert.equal(identitiesWithStoreAndSocial, IDENTITIES_WITH_STORE_AND_SOCIAL);
 
   return {
     identities: cohort.length,
@@ -61,6 +80,9 @@ function validateCohort(cohort: SyntheticIdentity[]): Record<string, number> {
     legacySocialAliasLinks: appLinks[LEGACY_SOCIAL_ALIAS],
     identitiesWithMultipleLinks: multiLinkIdentities,
     identitiesWithoutLinks,
+    identitiesWithBothSocialNames,
+    legacyOnlySocialIdentities,
+    identitiesWithStoreAndSocial,
   };
 }
 
