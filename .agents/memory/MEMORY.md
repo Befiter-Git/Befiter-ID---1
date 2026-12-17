@@ -2,4 +2,4 @@
 - [API key copying policy](api-key-copy-policy.md) — User approved one-time copying; do not add recoverable key storage without a new security decision.
 - [Maintenance rehearsals](maintenance-rehearsals.md) — Derive synthetic fixture IDs from the reviewed manifest, then separately verify production targets read-only.
 - [Social signup compatibility](social-signup-compatibility.md) — Preserve Social's email/phone mismatch block during identity-service changes; evolve the contract additively.
-- [Central identity policy](central-identity-policy.md) — Store creates identities only after approval; Social requires verified mobile for signup; identity and contact verification are separate.
+- [Central identity policy](central-identity-policy.md) — Identity and verification are separate; BeFiter.ID must not become a dependency in existing Store–Social workflows.
