@@ -27,6 +27,31 @@ The user confirmed that all 766 current central identity records are genuine and
 
 Production does not currently contain `public_befiter_ids`, `identity_creation_authorizations`, `identity_link_handoffs`, or `admin_audit_log`. The current Publish schema diff would add all four tables, not only `public_befiter_ids`; it reports no table removals or destructive changes. No schema change or publish was performed. A Public-ID-only production schema operation is not yet available through the current managed Publish diff.
 
+## Production schema blocker and tested one-table DDL
+
+**Blocker:** Replit-managed production schema changes are applied through Publish. The documented flow compares development and production schemas and applies the generated diff; it does not document selecting an individual table from that diff. The current diff contains `public_befiter_ids` plus `identity_creation_authorizations`, `identity_link_handoffs`, and `admin_audit_log`. Publishing that diff would exceed the approved scope. Direct production SQL and custom production migration workarounds are not approved and must not be used. See [How Publish updates your production database](https://docs.replit.com/features/data-and-storage/publish-database-changes).
+
+The following is the exact `public_befiter_ids` portion of the current generated diff. It was tested in development only, in a temporary schema inside a transaction that was rolled back; it is documentation, not an instruction to execute it directly in production.
+
+```sql
+CREATE TABLE "public_befiter_ids" (
+  "public_befiter_id" varchar(12) PRIMARY KEY,
+  "befiter_id" varchar(50) NOT NULL,
+  "assigned_at" timestamp DEFAULT now() NOT NULL,
+  CONSTRAINT "public_befiter_ids_format_ck"
+    CHECK (((public_befiter_id)::text ~ '^BF-M-[A-Z0-9]{7}$'::text))
+);
+
+CREATE UNIQUE INDEX "public_befiter_ids_identity_uq"
+  ON "public_befiter_ids" ("befiter_id");
+
+ALTER TABLE "public_befiter_ids"
+  ADD CONSTRAINT "public_befiter_ids_befiter_id_fkey"
+  FOREIGN KEY ("befiter_id") REFERENCES "befiter_ids"("id");
+```
+
+The development test confirmed that valid mappings are accepted and the Public ID primary key, unique identity index, format check, and identity foreign key reject invalid or duplicate mappings. The test transaction rolled back; no test schema remained. The development identity, app-link, and Public ID mapping counts remained 10, 10, and 0. Production remains unchanged. Task #41 assignment preparation is complete; production schema work and Public ID assignment remain pending a supported table-only migration path and separate approval.
+
 ## Classification and limits
 
 - **Eligible existing identities:** The 766 records in `befiter_ids`, per the user's explicit confirmation. Every record currently has at least one app link; there are no orphaned app links in this snapshot.
