@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { pgTable, text, varchar, boolean, timestamp, date, numeric, integer, jsonb, uniqueIndex } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, boolean, timestamp, date, numeric, integer, jsonb, uniqueIndex, check } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
@@ -59,6 +59,51 @@ export const befiterIds = pgTable("befiter_ids", {
   rejectedEmailAtIntake: text("rejected_email_at_intake"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export const publicBefiterIds = pgTable("public_befiter_ids", {
+  publicBefiterId: varchar("public_befiter_id", { length: 12 }).primaryKey(),
+  befiterId: varchar("befiter_id", { length: 50 }).notNull()
+    .references(() => befiterIds.id),
+  assignedAt: timestamp("assigned_at").notNull().defaultNow(),
+}, (table) => ({
+  identityUnique: uniqueIndex("public_befiter_ids_identity_uq").on(table.befiterId),
+  formatCheck: check(
+    "public_befiter_ids_format_ck",
+    sql`${table.publicBefiterId} ~ '^BF-M-[A-Z0-9]{7}$'`,
+  ),
+}));
+
+export const identityCreationAuthorizations = pgTable("identity_creation_authorizations", {
+  id: varchar("id", { length: 50 }).primaryKey().default(sql`gen_random_uuid()`),
+  befiterId: varchar("befiter_id", { length: 50 }).notNull().references(() => befiterIds.id),
+  appName: text("app_name").notNull(),
+  appUserId: text("app_user_id").notNull(),
+  flow: text("flow").notNull(),
+  authorizationReference: text("authorization_reference").notNull(),
+  verificationReference: text("verification_reference"),
+  contactType: text("contact_type"),
+  contactValue: text("contact_value"),
+  verificationMethod: text("verification_method"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+}, (table) => ({
+  authorizationUnique: uniqueIndex("identity_creation_auth_app_reference_uq")
+    .on(table.appName, table.authorizationReference),
+  verificationUnique: uniqueIndex("identity_creation_auth_verification_ref_uq")
+    .on(table.appName, table.verificationReference),
+}));
+
+export const identityLinkHandoffs = pgTable("identity_link_handoffs", {
+  id: varchar("id", { length: 50 }).primaryKey().default(sql`gen_random_uuid()`),
+  befiterId: varchar("befiter_id", { length: 50 }).notNull().references(() => befiterIds.id),
+  sourceApp: text("source_app").notNull(),
+  sourceAppUserId: text("source_app_user_id").notNull(),
+  targetApp: text("target_app").notNull(),
+  targetAppUserId: text("target_app_user_id").notNull(),
+  tokenHash: text("token_hash").notNull().unique(),
+  expiresAt: timestamp("expires_at").notNull(),
+  consumedAt: timestamp("consumed_at"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
 export const appLinks = pgTable("app_links", {
@@ -333,9 +378,9 @@ export const contactVerifications = pgTable("contact_verifications", {
   verifiedByApp: text("verified_by_app").notNull(),
   verificationContext: jsonb("verification_context")
     .$type<{
-      method: "email_otp" | "phone_otp";
+      method: "email_otp" | "phone_otp" | "whatsapp_otp";
       reference?: string;
-      purpose?: "app_user_reassociation";
+      purpose?: "app_user_reassociation" | "identity_creation" | "identity_contact_change";
       subjectAppUserId?: string;
     }>()
     .notNull()

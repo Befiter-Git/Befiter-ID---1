@@ -3,7 +3,7 @@ import { randomUUID } from "crypto";
 import { db } from "./db";
 import { wakeWebhookWorker } from "./webhook-worker-signal";
 import {
-  befiterIds, appLinks, apiKeys, identityUpdates, stats, leads, webhookEvents, contactVerifications,
+  befiterIds, publicBefiterIds, appLinks, apiKeys, identityUpdates, stats, leads, webhookEvents, contactVerifications,
   contactVerificationChallenges, appLinkReassociations, adminAuditLog,
   type BefiterId, type InsertBefiterId, type UpdateBefiterId, type PatchBefiterId,
   type AppLink, type ApiKey, type IdentityUpdate, type BefiterIdWithLinks,
@@ -26,6 +26,7 @@ import {
   type ReassociationInput,
   type ReassociationTransaction,
 } from "./app-link-reassociation";
+import { generatePublicBefiterId, publicBefiterIdAttemptLimit } from "./public-befiter-id";
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -54,6 +55,57 @@ async function transactionWithWebhookWake<T>(callback: (tx: Tx) => Promise<T>): 
   const result = await db.transaction(callback);
   wakeWebhookWorker();
   return result;
+}
+
+async function ensurePublicBefiterIdTx(tx: Tx, befiterId: string): Promise<string> {
+  const [existing] = await tx.select().from(publicBefiterIds)
+    .where(eq(publicBefiterIds.befiterId, befiterId)).limit(1);
+  if (existing) return existing.publicBefiterId;
+
+  for (let attempt = 0; attempt < publicBefiterIdAttemptLimit(); attempt += 1) {
+    const candidate = generatePublicBefiterId();
+    const [reserved] = await tx.insert(publicBefiterIds)
+      .values({ publicBefiterId: candidate, befiterId })
+      .onConflictDoNothing()
+      .returning();
+    if (reserved) return reserved.publicBefiterId;
+
+    // A concurrent request may have assigned the ID to this identity while
+    // this transaction was attempting its own reservation.
+    const [assignedToIdentity] = await tx.select().from(publicBefiterIds)
+      .where(eq(publicBefiterIds.befiterId, befiterId)).limit(1);
+    if (assignedToIdentity) return assignedToIdentity.publicBefiterId;
+    // Otherwise the generated public ID collided with another identity; retry.
+  }
+
+  throw new Error("Could not allocate a unique Public BeFiter ID after repeated collisions");
+}
+
+async function serializeIdentityTx(
+  tx: Tx,
+  identity: BefiterId,
+  links: AppLink[],
+): Promise<SerializedBefiterIdWithLinks> {
+  const [mapping] = await tx.select().from(publicBefiterIds)
+    .where(eq(publicBefiterIds.befiterId, identity.id)).limit(1);
+  return serializeIdentity({
+    ...identity,
+    publicBefiterId: mapping?.publicBefiterId ?? null,
+    appLinks: links,
+  });
+}
+
+async function serializeIdentityFromDb(
+  identity: BefiterId,
+  links: AppLink[],
+): Promise<SerializedBefiterIdWithLinks> {
+  const [mapping] = await db.select().from(publicBefiterIds)
+    .where(eq(publicBefiterIds.befiterId, identity.id)).limit(1);
+  return serializeIdentity({
+    ...identity,
+    publicBefiterId: mapping?.publicBefiterId ?? null,
+    appLinks: links,
+  });
 }
 
 function buildEnvelopeJson(eventType: WebhookEventType, eventId: string, data: Record<string, unknown>): string {
@@ -97,6 +149,11 @@ export class EmailTakenError extends Error {
 export class IdentityNotFoundError extends Error {
   code = "IDENTITY_NOT_FOUND" as const;
   constructor() { super("Identity not found"); }
+}
+
+export class IdentityPermanentError extends Error {
+  code = "IDENTITY_PERMANENT" as const;
+  constructor() { super("This identity has a permanent Public BeFiter ID and cannot be deleted"); }
 }
 
 export class ContactVerificationMismatchError extends Error {
@@ -153,6 +210,7 @@ export interface CreateOrUpdateResult {
 export type SerializedBefiterId = Omit<BefiterId, "height" | "weight"> & {
   height: number | null;
   weight: number | null;
+  publicBefiterId: string | null;
 };
 export type SerializedBefiterIdWithLinks = SerializedBefiterId & { appLinks: AppLink[] };
 
@@ -169,12 +227,15 @@ function unionFitnessGoalsFromLinks(links: AppLink[], fallback: string[] | null 
   return Array.from(set);
 }
 
-export function serializeIdentity(identity: BefiterId): SerializedBefiterId;
-export function serializeIdentity(identity: BefiterIdWithLinks): SerializedBefiterIdWithLinks;
-export function serializeIdentity(identity: BefiterId | BefiterIdWithLinks): SerializedBefiterId | SerializedBefiterIdWithLinks {
+export function serializeIdentity(identity: BefiterId & { publicBefiterId?: string | null }): SerializedBefiterId;
+export function serializeIdentity(identity: BefiterIdWithLinks & { publicBefiterId?: string | null }): SerializedBefiterIdWithLinks;
+export function serializeIdentity(
+  identity: (BefiterId | BefiterIdWithLinks) & { publicBefiterId?: string | null },
+): SerializedBefiterId | SerializedBefiterIdWithLinks {
   const links = (identity as BefiterIdWithLinks).appLinks;
   const base = {
     ...identity,
+    publicBefiterId: identity.publicBefiterId ?? null,
     height: identity.height != null ? Number(identity.height) : null,
     weight: identity.weight != null ? Number(identity.weight) : null,
   } as SerializedBefiterId & { appLinks?: AppLink[] };
@@ -416,16 +477,14 @@ export class DatabaseStorage implements IStorage {
   private async getIdentityWithLinks(befiterId: string): Promise<SerializedBefiterIdWithLinks> {
     const [identity] = await db.select().from(befiterIds).where(eq(befiterIds.id, befiterId)).limit(1);
     const links = await db.select().from(appLinks).where(eq(appLinks.befiterId, befiterId));
-    return serializeIdentity({ ...identity, appLinks: links });
+    return serializeIdentityFromDb(identity, links);
   }
 
   async ensureAppLink(befiterId: string, appName: string, appUserId: string): Promise<void> {
-    const existing = await db.select().from(appLinks)
-      .where(and(eq(appLinks.befiterId, befiterId), eq(appLinks.appName, appName)))
-      .limit(1);
-    if (existing.length === 0) {
-      await db.insert(appLinks).values({ befiterId, appName, appUserId });
-    }
+    await db.transaction(async (tx) => {
+      await ensurePublicBefiterIdTx(tx, befiterId);
+      await tx.insert(appLinks).values({ befiterId, appName, appUserId }).onConflictDoNothing();
+    });
   }
 
   private async mirrorFitnessGoalsToLegacyTx(tx: Tx, befiterId: string): Promise<void> {
@@ -465,7 +524,7 @@ export class DatabaseStorage implements IStorage {
       .limit(limit).offset(offset).orderBy(sql`${befiterIds.createdAt} DESC`);
     const results = await Promise.all(rows.map(async (row) => {
       const links = await db.select().from(appLinks).where(eq(appLinks.befiterId, row.id));
-      return serializeIdentity({ ...row, appLinks: links });
+      return serializeIdentityFromDb(row, links);
     }));
     return { results, total: totalRow.count };
   }
@@ -499,7 +558,7 @@ export class DatabaseStorage implements IStorage {
       ]);
       const [identityRow] = await tx.select().from(befiterIds).where(eq(befiterIds.id, befiterId)).limit(1);
       const links = await tx.select().from(appLinks).where(eq(appLinks.befiterId, befiterId));
-      const identity = serializeIdentity({ ...identityRow, appLinks: links });
+      const identity = await serializeIdentityTx(tx, identityRow, links);
       // Resync downstream apps with the corrected email so caller systems can
       // re-key on the real address instead of the quarantine placeholder.
       await insertWebhookEventsTx(tx, "identity.updated", {
@@ -519,6 +578,7 @@ export class DatabaseStorage implements IStorage {
         .where(eq(befiterIds.email, data.email.toLowerCase())).limit(1);
 
       if (existingByEmail) {
+        await ensurePublicBefiterIdTx(tx, existingByEmail.id);
         // Never overwrite an existing real phone with a quarantine placeholder
         // (`unknown-…`). If the incoming phone is a placeholder, treat phone
         // as "no change" for an already-known identity.
@@ -563,7 +623,7 @@ export class DatabaseStorage implements IStorage {
 
         const [identityRow] = await tx.select().from(befiterIds).where(eq(befiterIds.id, existingByEmail.id)).limit(1);
         const links = await tx.select().from(appLinks).where(eq(appLinks.befiterId, existingByEmail.id));
-        const identity = serializeIdentity({ ...identityRow, appLinks: links });
+        const identity = await serializeIdentityTx(tx, identityRow, links);
 
         if (auditEntries.length > 0) {
           await insertWebhookEventsTx(tx, "identity.updated", {
@@ -587,6 +647,7 @@ export class DatabaseStorage implements IStorage {
         identityTag: "member",
         rejectedEmailAtIntake: rejectedEmail,
       }).returning();
+      await ensurePublicBefiterIdTx(tx, newIdentity.id);
 
       if (newIdentity.dateOfBirth) {
         await tx.insert(identityUpdates).values([
@@ -616,7 +677,7 @@ export class DatabaseStorage implements IStorage {
       }
       const links = await tx.select().from(appLinks).where(eq(appLinks.befiterId, newIdentity.id));
       const [refreshedIdentity] = await tx.select().from(befiterIds).where(eq(befiterIds.id, newIdentity.id)).limit(1);
-      const identity = serializeIdentity({ ...refreshedIdentity, appLinks: links });
+      const identity = await serializeIdentityTx(tx, refreshedIdentity, links);
       await insertWebhookEventsTx(tx, "identity.created", { source_app: appName, identity });
       return { identity, created: true };
     });
@@ -648,7 +709,7 @@ export class DatabaseStorage implements IStorage {
 
       const [identityRow] = await tx.select().from(befiterIds).where(eq(befiterIds.id, befiterId)).limit(1);
       const links = await tx.select().from(appLinks).where(eq(appLinks.befiterId, befiterId));
-      const updated = serializeIdentity({ ...identityRow, appLinks: links });
+      const updated = await serializeIdentityTx(tx, identityRow, links);
 
       if (auditEntries.length > 0) {
         await insertWebhookEventsTx(tx, "identity.updated", {
@@ -734,7 +795,7 @@ export class DatabaseStorage implements IStorage {
 
     const [identityRow] = await tx.select().from(befiterIds).where(eq(befiterIds.id, befiterId)).limit(1);
     const links = await tx.select().from(appLinks).where(eq(appLinks.befiterId, befiterId));
-    const updated = serializeIdentity({ ...identityRow, appLinks: links });
+    const updated = await serializeIdentityTx(tx, identityRow, links);
 
     if (auditEntries.length > 0) {
       await insertWebhookEventsTx(tx, "identity.updated", {
@@ -782,7 +843,11 @@ export class DatabaseStorage implements IStorage {
 
         if (existing.dateOfBirth === input.dateOfBirth) {
           return {
-            identity: serializeIdentity({ ...existing, appLinks: await tx.select().from(appLinks).where(eq(appLinks.befiterId, input.befiterId)) }),
+            identity: await serializeIdentityTx(
+              tx,
+              existing,
+              await tx.select().from(appLinks).where(eq(appLinks.befiterId, input.befiterId)),
+            ),
             changed: false,
           };
         }
@@ -824,7 +889,7 @@ export class DatabaseStorage implements IStorage {
         .limit(1);
       const updatedLinks = await tx.select().from(appLinks)
         .where(eq(appLinks.befiterId, input.befiterId));
-      const identity = serializeIdentity({ ...identityRow, appLinks: updatedLinks });
+      const identity = await serializeIdentityTx(tx, identityRow, updatedLinks);
       await insertWebhookEventsTx(tx, "identity.updated", {
         source_app: input.appName,
         changed_fields: ["dateOfBirth"],
@@ -893,7 +958,7 @@ export class DatabaseStorage implements IStorage {
 
       const [identityRow] = await tx.select().from(befiterIds).where(eq(befiterIds.id, befiterId)).limit(1);
       const links = await tx.select().from(appLinks).where(eq(appLinks.befiterId, befiterId));
-      return serializeIdentity({ ...identityRow, appLinks: links });
+      return serializeIdentityTx(tx, identityRow, links);
     });
   }
 
@@ -901,15 +966,16 @@ export class DatabaseStorage implements IStorage {
     const [identity] = await db.select().from(befiterIds).where(eq(befiterIds.id, befiterId)).limit(1);
     if (!identity) return undefined;
     const links = await db.select().from(appLinks).where(eq(appLinks.befiterId, befiterId));
-    return serializeIdentity({ ...identity, appLinks: links });
+    return serializeIdentityFromDb(identity, links);
   }
 
   async linkApp(befiterId: string, appName: string, appUserId: string): Promise<AppLink> {
     return await transactionWithWebhookWake(async (tx) => {
+      await ensurePublicBefiterIdTx(tx, befiterId);
       const [link] = await tx.insert(appLinks).values({ befiterId, appName, appUserId }).returning();
       const [identityRow] = await tx.select().from(befiterIds).where(eq(befiterIds.id, befiterId)).limit(1);
       const links = await tx.select().from(appLinks).where(eq(appLinks.befiterId, befiterId));
-      const identity = serializeIdentity({ ...identityRow, appLinks: links });
+      const identity = await serializeIdentityTx(tx, identityRow, links);
       await insertWebhookEventsTx(tx, "identity.app_linked", {
         source_app: appName,
         app_name: appName,
@@ -1094,7 +1160,7 @@ export class DatabaseStorage implements IStorage {
     const results: SerializedBefiterIdWithLinks[] = await Promise.all(
       rows.map(async (row) => {
         const links = await db.select().from(appLinks).where(eq(appLinks.befiterId, row.id));
-        return serializeIdentity({ ...row, appLinks: links });
+        return serializeIdentityFromDb(row, links);
       })
     );
 
@@ -1130,6 +1196,9 @@ export class DatabaseStorage implements IStorage {
   async deleteIdentity(befiterId: string, adminUsername: string): Promise<void> {
     await db.transaction(async (tx) => {
       const [existing] = await tx.select().from(befiterIds).where(eq(befiterIds.id, befiterId)).limit(1);
+      const [publicId] = await tx.select().from(publicBefiterIds)
+        .where(eq(publicBefiterIds.befiterId, befiterId)).limit(1);
+      if (publicId) throw new IdentityPermanentError();
 
       // Archive the full mutation history to admin_audit_log before deletion
       // so per-field change records survive even after identity_updates rows are removed
@@ -1475,7 +1544,7 @@ export class DatabaseStorage implements IStorage {
             if (!identity) return undefined;
             const links = await tx.select().from(appLinks)
               .where(eq(appLinks.befiterId, befiterId));
-            return serializeIdentity({ ...identity, appLinks: links }) as unknown as ReassociationIdentity;
+            return await serializeIdentityTx(tx, identity, links) as unknown as ReassociationIdentity;
           },
         };
 

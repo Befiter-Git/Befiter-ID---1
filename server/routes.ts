@@ -9,6 +9,7 @@ import {
   ContactVerificationReferenceUsedError,
   EmailTakenError,
   IdentityNotFoundError,
+  IdentityPermanentError,
   LeadNotFoundError,
   extractMetadataBucket,
   isValidEmail,
@@ -222,6 +223,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       await storage.deleteIdentity(req.params.befiterId, adminUsername);
       return res.json({ success: true });
     } catch (err) {
+      if (err instanceof IdentityPermanentError) {
+        return res.status(409).json({
+          error: err.message,
+          code: err.code,
+        });
+      }
       console.error(err);
       return res.status(500).json({ error: "Failed to delete identity" });
     }
