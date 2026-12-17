@@ -4,7 +4,25 @@ import test from "node:test";
 import { buildWebhookDelivery, signWebhookPayload } from "./webhook-publisher";
 
 const secret = "synthetic-webhook-secret";
-const timestamp = "1765800000";
+const timestamp = String(Math.floor(Date.now() / 1000));
+
+function passesSocialWebhookContract(delivery: { body: string; headers: Record<string, string> }): boolean {
+  const ts = Number.parseInt(delivery.headers["X-Befiter-Timestamp"] ?? "", 10);
+  if (!Number.isFinite(ts) || Math.abs(Math.floor(Date.now() / 1000) - ts) > 300) return false;
+  const expected = `sha256=${createHmac("sha256", secret).update(delivery.body).digest("hex")}`;
+  if (delivery.headers["X-Befiter-Signature"] !== expected) return false;
+
+  try {
+    const envelope = JSON.parse(delivery.body);
+    return typeof envelope.eventId === "string"
+      && typeof envelope.eventType === "string"
+      && typeof envelope.occurredAt === "string"
+      && !Number.isNaN(Date.parse(envelope.occurredAt))
+      && envelope.source === "befiter-id";
+  } catch {
+    return false;
+  }
+}
 
 test("BeFiter.ID identity webhook delivery matches Social's signature and envelope contract", () => {
   const event = {
@@ -42,6 +60,7 @@ test("BeFiter.ID identity webhook delivery matches Social's signature and envelo
     delivery.headers["X-Befiter-Signature"],
     `sha256=${createHmac("sha256", secret).update(delivery.body).digest("hex")}`,
   );
+  assert.equal(passesSocialWebhookContract(delivery), true);
 });
 
 test("BeFiter.ID app-link events use the Social-compatible envelope", () => {
@@ -58,10 +77,12 @@ test("BeFiter.ID app-link events use the Social-compatible envelope", () => {
       data: { befiter_id: "synthetic-identity-id", app_name: "befiter_com" },
     }),
   };
-  const parsed = JSON.parse(buildWebhookDelivery(event, secret, timestamp).body);
+  const delivery = buildWebhookDelivery(event, secret, timestamp);
+  const parsed = JSON.parse(delivery.body);
   assert.equal(parsed.eventType, "identity.app_linked");
   assert.equal(parsed.source, "befiter-id");
   assert.equal(parsed.befiterId, "synthetic-identity-id");
+  assert.equal(passesSocialWebhookContract(delivery), true);
 });
 
 test("legacy identity events derive the Social identity key from the nested identity", () => {

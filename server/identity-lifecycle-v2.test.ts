@@ -190,7 +190,13 @@ test("end-to-end v2 identity lifecycle: Store bulk approval, Social WhatsApp sig
     const storeLink = storeBulkRes.json.identity.appLinks.find((l: any) => l.appName === "befiter_store");
     assert.equal(storeLink.metadata.unverifiedEmail, storeUnverifiedEmail);
     const publicIdSearch = await storage.searchIdentities(storePublicId, 1, 10);
-    assert.ok(publicIdSearch.results.some((identity) => identity.id === storeIdentityId));
+    assert.ok(publicIdSearch.results.some((identity) =>
+      identity.id === storeIdentityId && identity.publicBefiterId === storePublicId,
+    ));
+    const partialPublicIdSearch = await storage.searchIdentities(storePublicId.slice(4, 9), 1, 10);
+    assert.ok(partialPublicIdSearch.results.some((identity) =>
+      identity.id === storeIdentityId && identity.publicBefiterId === storePublicId,
+    ));
 
     // A manually registered Store member receives a central identity only
     // with a fresh app-scoped OTP attestation.
