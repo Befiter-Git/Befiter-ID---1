@@ -14,6 +14,8 @@ import { queryClient } from "@/lib/queryClient";
 import { format } from "date-fns";
 import type { BefiterIdWithLinks } from "@shared/schema";
 
+type AdminIdentity = BefiterIdWithLinks & { publicBefiterId?: string | null };
+
 export default function Identities() {
   const { isLoading: authLoading, isAuthenticated } = useAdminAuth();
   const [, setLocation] = useLocation();
@@ -24,7 +26,7 @@ export default function Identities() {
   const [confirmDelete, setConfirmDelete] = useState<{ id: string; fullName: string } | null>(null);
   const limit = 50;
 
-  const { data, isLoading } = useQuery<{ results: BefiterIdWithLinks[]; total: number }>({
+  const { data, isLoading } = useQuery<{ results: AdminIdentity[]; total: number }>({
     queryKey: ["/admin/identities", query, page],
     queryFn: async () => {
       const params = new URLSearchParams({ q: query, page: String(page), limit: String(limit) });
@@ -70,7 +72,7 @@ export default function Identities() {
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
             <Input
               type="search"
-              placeholder="Search by name, phone, or email..."
+              placeholder="Search by Public ID, name, phone, or email..."
               className="pl-9"
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
@@ -96,6 +98,7 @@ export default function Identities() {
           <Table>
             <TableHeader>
               <TableRow className="bg-muted/50">
+                <TableHead>Public BeFiter ID</TableHead>
                 <TableHead>Name</TableHead>
                 <TableHead>Phone</TableHead>
                 <TableHead>Email</TableHead>
@@ -108,14 +111,14 @@ export default function Identities() {
               {isLoading ? (
                 [...Array(6)].map((_, i) => (
                   <TableRow key={i}>
-                    {[...Array(6)].map((_, j) => (
+                    {[...Array(7)].map((_, j) => (
                       <TableCell key={j}><Skeleton className="h-4 w-full" /></TableCell>
                     ))}
                   </TableRow>
                 ))
               ) : !data?.results.length ? (
                 <TableRow>
-                  <TableCell colSpan={6} className="text-center py-12 text-muted-foreground" data-testid="identities-empty">
+                  <TableCell colSpan={7} className="text-center py-12 text-muted-foreground" data-testid="identities-empty">
                     {query ? "No identities match your search." : "No identities found."}
                   </TableCell>
                 </TableRow>
@@ -127,6 +130,9 @@ export default function Identities() {
                     onClick={() => setLocation(`/admin/identity/${identity.id}`)}
                     data-testid={`row-identity-${identity.id}`}
                   >
+                    <TableCell className="font-mono text-sm" data-testid={`public-befiter-id-${identity.id}`}>
+                      {identity.publicBefiterId || <span className="text-muted-foreground">Not assigned</span>}
+                    </TableCell>
                     <TableCell className="font-medium">{identity.fullName}</TableCell>
                     <TableCell className="text-muted-foreground font-mono text-sm">{identity.currentPhone}</TableCell>
                     <TableCell className="text-muted-foreground text-sm">{identity.email}</TableCell>

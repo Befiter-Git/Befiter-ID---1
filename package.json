@@ -11,6 +11,8 @@
     "test:reassociation": "tsx --test server/app-link-reassociation.test.ts",
     "test:api-keys": "tsx --test server/api-key-overlap.test.ts",
     "test:identity-v2": "tsx --test server/identity-lifecycle-v2.test.ts",
+    "test:webhook-publisher": "tsx --test server/webhook-publisher.test.ts",
+    "rehearsal:public-id-backfill": "tsx scripts/rehearse-public-id-backfill.ts",
     "db:push": "drizzle-kit push"
   },
   "dependencies": {

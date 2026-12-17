@@ -1164,12 +1164,24 @@ export class DatabaseStorage implements IStorage {
 
   async searchIdentities(query: string, page: number, limit: number): Promise<{ results: SerializedBefiterIdWithLinks[]; total: number }> {
     const offset = (page - 1) * limit;
+    const publicIdTable = await db.execute(sql`
+      select to_regclass('public_befiter_ids') is not null as ready
+    `);
+    const canSearchPublicId = Boolean(publicIdTable.rows[0]?.ready);
 
     const whereClause = query
       ? or(
           ilike(befiterIds.fullName, `%${query}%`),
           ilike(befiterIds.email, `%${query}%`),
           ilike(befiterIds.currentPhone, `%${query}%`),
+          ...(canSearchPublicId
+            ? [sql`exists (
+                select 1
+                from public_befiter_ids pbi
+                where pbi.befiter_id = ${befiterIds.id}
+                  and pbi.public_befiter_id ilike ${`%${query}%`}
+              )`]
+            : []),
         )
       : undefined;
 

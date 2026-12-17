@@ -41,8 +41,54 @@ export function signWebhookPayload(body: string, secret: string, ts = Math.floor
   return { ts, sig, header: `v1,t=${ts},sig=${sig}` };
 }
 
-function sign(body: string, secret: string): { ts: string; sig: string; header: string } {
-  return signWebhookPayload(body, secret);
+export function buildWebhookDelivery(
+  event: Pick<WebhookEvent, "eventId" | "eventType" | "destination" | "payload">,
+  secret: string,
+  ts = Math.floor(Date.now() / 1000).toString(),
+): { body: string; headers: Record<string, string> } {
+  if (event.destination === "com") {
+    const source = JSON.parse(event.payload) as Record<string, unknown>;
+    const data = source.data && typeof source.data === "object" && !Array.isArray(source.data)
+      ? source.data as Record<string, unknown>
+      : {};
+    const embeddedIdentity = data.identity && typeof data.identity === "object" && !Array.isArray(data.identity)
+      ? data.identity as Record<string, unknown>
+      : {};
+    const sourceBefiterId = data.befiter_id ?? data.befiterId ?? embeddedIdentity.id;
+    const payload = {
+      eventId: typeof source.event_id === "string" ? source.event_id : event.eventId,
+      eventType: typeof source.event_type === "string" ? source.event_type : event.eventType,
+      occurredAt: typeof source.occurred_at === "string" ? source.occurred_at : new Date().toISOString(),
+      version: source.version ?? "1.0",
+      source: "befiter-id",
+      ...(typeof sourceBefiterId === "string" ? { befiterId: sourceBefiterId } : {}),
+      data,
+    };
+    const body = JSON.stringify(payload);
+    const signature = createHmac("sha256", secret).update(body).digest("hex");
+    return {
+      body,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Befiter-Timestamp": ts,
+        "X-Befiter-Signature": `sha256=${signature}`,
+        "X-Befiter-Event-Id": payload.eventId,
+        "X-Befiter-Event-Type": payload.eventType,
+        "X-Befiter-Source": "befiter-id",
+      },
+    };
+  }
+
+  const signature = signWebhookPayload(event.payload, secret, ts);
+  return {
+    body: event.payload,
+    headers: {
+      "Content-Type": "application/json",
+      "X-Befiter-Signature": signature.header,
+      "X-Befiter-Event-Id": event.eventId,
+      "X-Befiter-Event-Type": event.eventType,
+    },
+  };
 }
 
 async function deliverOne(event: WebhookEvent): Promise<void> {
@@ -54,19 +100,14 @@ async function deliverOne(event: WebhookEvent): Promise<void> {
     return;
   }
 
-  const { header } = sign(event.payload, cfg.secret);
+  const delivery = buildWebhookDelivery(event, cfg.secret);
 
   let response: Response;
   try {
     response = await fetch(cfg.url, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Befiter-Signature": header,
-        "X-Befiter-Event-Id": event.eventId,
-        "X-Befiter-Event-Type": event.eventType,
-      },
-      body: event.payload,
+      headers: delivery.headers,
+      body: delivery.body,
       signal: AbortSignal.timeout(15_000),
     });
   } catch (err) {

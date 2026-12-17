@@ -18,6 +18,8 @@ import { queryClient } from "@/lib/queryClient";
 import { format } from "date-fns";
 import type { BefiterIdWithLinks } from "@shared/schema";
 
+type AdminIdentity = BefiterIdWithLinks & { publicBefiterId?: string | null };
+
 type EditableSection = "core" | "address" | "personal" | "health" | null;
 
 function ReadOnlyField({ label, value, locked }: { label: string; value?: string | null; locked?: boolean }) {
@@ -131,7 +133,7 @@ export default function IdentityProfile() {
   const [editData, setEditData] = useState<Record<string, string>>({});
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
-  const { data, isLoading } = useQuery<{ identity: BefiterIdWithLinks }>({
+  const { data, isLoading } = useQuery<{ identity: AdminIdentity }>({
     queryKey: ["/admin/identity", befiterId],
     queryFn: async () => {
       const res = await fetch(`/admin/identity/${befiterId}`);
@@ -244,6 +246,10 @@ export default function IdentityProfile() {
             </Button>
             <div className="flex items-center gap-2 ml-2">
               <span className="text-xs text-muted-foreground font-mono" data-testid="text-befiter-id">{identity.id}</span>
+              <span className="text-xs text-muted-foreground">Public BeFiter ID</span>
+              <span className="text-xs font-mono font-semibold" data-testid="text-public-befiter-id">
+                {identity.publicBefiterId || "Not assigned"}
+              </span>
               <Badge variant="secondary" data-testid="badge-identity-tag">{identity.identityTag}</Badge>
             </div>
           </div>

@@ -189,6 +189,36 @@ test("end-to-end v2 identity lifecycle: Store bulk approval, Social WhatsApp sig
     assert.ok((storeBulkRes.json.identity.email as string).endsWith("@befiter.invalid"));
     const storeLink = storeBulkRes.json.identity.appLinks.find((l: any) => l.appName === "befiter_store");
     assert.equal(storeLink.metadata.unverifiedEmail, storeUnverifiedEmail);
+    const publicIdSearch = await storage.searchIdentities(storePublicId, 1, 10);
+    assert.ok(publicIdSearch.results.some((identity) => identity.id === storeIdentityId));
+
+    // A manually registered Store member receives a central identity only
+    // with a fresh app-scoped OTP attestation.
+    const storeManualPhone = `+1202560${Math.floor(1000 + Math.random() * 8999)}`;
+    const storeManualRes = await apiRequest("POST", "/api/v2/identity/resolve", storeKey, {
+      flow: "store_manual_registration",
+      appUserId: `store-manual-${runId}`,
+      authorizationReference: freshRef("store-manual-auth"),
+      fullName: "Manual Store Member",
+      phone: storeManualPhone,
+      verification: {
+        contactType: "phone",
+        contactValue: storeManualPhone,
+        method: "whatsapp_otp",
+        reference: freshRef("store-manual-otp"),
+        verifiedAt: nowIso(),
+      },
+    });
+    assert.equal(storeManualRes.status, 201);
+    assert.equal(isValidPublicBefiterId(storeManualRes.json.identity.publicBefiterId), true);
+    const storeManualIdentityId = storeManualRes.json.identity.id as string;
+    createdIdentityIds.push(storeManualIdentityId);
+    assert.ok(await storage.getContactVerification(
+      storeManualIdentityId,
+      "phone",
+      storeManualPhone,
+      "befiter_store",
+    ));
 
     // 3. Exact idempotent replay returns 200 with same UUID & Public ID
     const replayRes = await apiRequest("POST", "/api/v2/identity/resolve", storeKey, storeBulkPayload);
