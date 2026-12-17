@@ -81,6 +81,7 @@ export const identityCreationAuthorizations = pgTable("identity_creation_authori
   appUserId: text("app_user_id").notNull(),
   flow: text("flow").notNull(),
   authorizationReference: text("authorization_reference").notNull(),
+  requestFingerprint: text("request_fingerprint").notNull(),
   verificationReference: text("verification_reference"),
   contactType: text("contact_type"),
   contactValue: text("contact_value"),
@@ -330,7 +331,6 @@ export const insertLeadSchema = createInsertSchema(leads).omit({
 
 export const patchLeadSchema = createInsertSchema(leads).omit({
   id: true,
-  appName: true,
   storeLeadId: true,
   createdAt: true,
   updatedAt: true,

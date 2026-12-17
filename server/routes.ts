@@ -1,4 +1,4 @@
-import type { Express, Request, Response } from "express";
+import type { Express, Request as ExpressRequest, Response } from "express";
 import { createServer, type Server } from "http";
 import bcrypt from "bcryptjs";
 import { randomBytes, randomUUID } from "crypto";
@@ -10,6 +10,7 @@ import {
   EmailTakenError,
   IdentityNotFoundError,
   IdentityPermanentError,
+  IdentityV2RequiredError,
   LeadNotFoundError,
   extractMetadataBucket,
   isValidEmail,
@@ -37,12 +38,15 @@ import {
   isDateOfBirthApp,
 } from "./date-of-birth";
 import { z } from "zod";
+import { registerIdentityV2Routes } from "./identity-v2-routes";
+
+type Request = ExpressRequest<Record<string, string>>;
 
 const contactVerificationRequestSchema = z.object({
   contactType: z.enum(["email", "phone"]),
   contactValue: z.string().trim().min(1).max(254),
   context: z.object({
-    method: z.enum(["email_otp", "phone_otp"]),
+    method: z.enum(["email_otp", "phone_otp", "whatsapp_otp"]),
     reference: z.string().trim().min(1).max(128).optional(),
     purpose: z.literal("app_user_reassociation").optional(),
     subjectAppUserId: z.string().trim().min(1).max(200).optional(),
@@ -72,7 +76,7 @@ const contactVerificationRequestSchema = z.object({
   }
   const methodMatchesContact = request.contactType === "email"
     ? request.context.method === "email_otp"
-    : request.context.method === "phone_otp";
+    : request.context.method === "phone_otp" || request.context.method === "whatsapp_otp";
   if (!methodMatchesContact) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -119,6 +123,7 @@ function contactMatchConflict(res: Response) {
 }
 
 export async function registerRoutes(httpServer: Server, app: Express): Promise<Server> {
+  registerIdentityV2Routes(app);
   app.use(sessionMiddleware);
 
   // ─── Admin Auth Routes ────────────────────────────────────────────────────
@@ -210,6 +215,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const updated = await storage.adminUpdateIdentity(req.params.befiterId, safeUpdate, adminUsername);
       return res.json({ identity: updated });
     } catch (err) {
+      if (err instanceof IdentityV2RequiredError) {
+        return res.status(409).json({ error: err.message, code: err.code });
+      }
       console.error(err);
       return res.status(500).json({ error: "Failed to update identity" });
     }
@@ -411,7 +419,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
       const methodMatchesContact = contactType === "email"
         ? context.method === "email_otp"
-        : context.method === "phone_otp";
+        : context.method === "phone_otp" || context.method === "whatsapp_otp";
       if (!methodMatchesContact) {
         return res.status(422).json({
           error: "Verification method does not match contact type",
@@ -720,6 +728,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         warnings: warnings.length > 0 ? warnings : undefined,
       });
     } catch (err) {
+      if (err instanceof IdentityV2RequiredError) {
+        return res.status(409).json({ error: err.message, code: err.code });
+      }
       console.error(err);
       return res.status(500).json({ error: "Failed to create identity" });
     }
@@ -918,6 +929,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         warnings: warnings.length > 0 ? warnings : undefined,
       });
     } catch (err) {
+      if (err instanceof IdentityV2RequiredError) {
+        return res.status(409).json({ error: err.message, code: err.code });
+      }
       if (err instanceof EmailTakenError || (err as { code?: string })?.code === "EMAIL_TAKEN") {
         return res.status(409).json({ error: "Email already in use" });
       }
@@ -1031,6 +1045,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const updated = await storage.patchIdentity(req.params.id, data, req.appName!, { metadata });
       return res.json({ identity: scopeFitnessGoalsToApp(updated, req.appName!), warnings: warnings.length > 0 ? warnings : undefined });
     } catch (err) {
+      if (err instanceof IdentityV2RequiredError) {
+        return res.status(409).json({ error: err.message, code: err.code });
+      }
       if (err instanceof IdentityNotFoundError || (err as { code?: string })?.code === "IDENTITY_NOT_FOUND") {
         return res.status(404).json({ error: "Identity not found" });
       }
@@ -1087,6 +1104,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const identity = await storage.getIdentity(req.params.befiterId);
       return res.status(201).json({ identity: identity ? scopeFitnessGoalsToApp(identity, req.appName!) : identity });
     } catch (err) {
+      if (err instanceof IdentityV2RequiredError) {
+        return res.status(409).json({ error: err.message, code: err.code });
+      }
       console.error(err);
       return res.status(500).json({ error: "Failed to link app" });
     }
@@ -1239,6 +1259,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const identity = await storage.clearRejectedEmail(req.params.id as string, email, adminUsername);
       return res.json({ identity });
     } catch (err) {
+      if (err instanceof IdentityV2RequiredError) {
+        return res.status(409).json({ error: err.message, code: err.code });
+      }
       if (err instanceof IdentityNotFoundError) return res.status(404).json({ error: "Identity not found" });
       if (err instanceof EmailTakenError) return res.status(409).json({ error: "Email already in use" });
       const msg = err instanceof Error ? err.message : String(err);

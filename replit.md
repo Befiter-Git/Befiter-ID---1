@@ -25,6 +25,9 @@ Centralised identity platform for the BeFiter ecosystem. Single source of truth 
 | `identity_updates` | Audit log — one row per changed field |
 | `stats` | Persistent counters (duplicate_prevention_count) |
 | `contact_verifications` | App-scoped OTP attestations for exact current email/phone values |
+| `public_befiter_ids` | Permanent immutable `BF-M-XXXXXXX` Public BeFiter ID mapping (1:1 with `befiter_ids.id`) |
+| `identity_creation_authorizations` | Idempotent audit & replay-protection records for v2 authorized identity creation and contact changes |
+| `identity_link_handoffs` | Short-lived, single-use, SHA-256-hashed Store-to-Social Studio Login handoff tokens |
 
 ## API Key Authentication
 
@@ -49,6 +52,12 @@ All require `x-api-key` header:
 | PATCH | `/api/identity/:id` | Partial patch with phone archiving + email uniqueness; 404 if not found, 409 if email taken |
 | POST | `/api/identity/:id/link` | Link another app to existing identity |
 | GET | `/api/identity/:id` | Fetch identity + all app links |
+| POST | `/api/v2/identity/resolve` | Server-to-server authorized identity creation (`store_approved_bulk`, `store_manual_registration`, `social_direct_signup`), permanent Public ID assignment, and unverified email isolation |
+| POST | `/api/v2/identity/link-handoffs` | Store issues a short-lived, single-use Studio Login handoff token for `befiter_com` |
+| POST | `/api/v2/identity/link-handoffs/consume` | Social consumes a Store Studio Login handoff without a second OTP |
+| PATCH | `/api/v2/identity/:id/unverified-email` | Stores or clears an app-scoped optional unverified email in `app_links.metadata` without touching central `befiter_ids.email` |
+| POST | `/api/v2/identity/:id/contact-changes` | Verified phone/email change with stale-value conflict check, recycled-number protection, and prior-attestation invalidation |
+| GET | `/api/v2/identity/by-public-id/:publicBefiterId` | Fetch a linked identity by its permanent `BF-M-XXXXXXX` Public BeFiter ID |
 
 ## Admin Dashboard Routes
 

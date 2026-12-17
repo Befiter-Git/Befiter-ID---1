@@ -3,7 +3,8 @@ import { randomUUID } from "crypto";
 import { db } from "./db";
 import { wakeWebhookWorker } from "./webhook-worker-signal";
 import {
-  befiterIds, publicBefiterIds, appLinks, apiKeys, identityUpdates, stats, leads, webhookEvents, contactVerifications,
+  befiterIds, publicBefiterIds,
+  appLinks, apiKeys, identityUpdates, stats, leads, webhookEvents, contactVerifications,
   contactVerificationChallenges, appLinkReassociations, adminAuditLog,
   type BefiterId, type InsertBefiterId, type UpdateBefiterId, type PatchBefiterId,
   type AppLink, type ApiKey, type IdentityUpdate, type BefiterIdWithLinks,
@@ -26,9 +27,21 @@ import {
   type ReassociationInput,
   type ReassociationTransaction,
 } from "./app-link-reassociation";
-import { generatePublicBefiterId, publicBefiterIdAttemptLimit } from "./public-befiter-id";
+import { allocatePublicBefiterId } from "./public-befiter-id";
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+export class IdentityV2RequiredError extends Error {
+  code = "AUTHORIZED_IDENTITY_ENDPOINT_REQUIRED" as const;
+  constructor() { super("This identity requires the authorized versioned contact or linking workflow"); }
+}
+
+async function assertLegacyContactMutationAllowed(tx: Tx, id: string) {
+  const availability = await tx.execute(sql`select to_regclass('identity_creation_authorizations') is not null as ready`);
+  if (!availability.rows[0]?.ready) return;
+  const result = await tx.execute(sql`select 1 from identity_creation_authorizations where befiter_id = ${id} limit 1`);
+  if (result.rows.length) throw new IdentityV2RequiredError();
+}
 
 async function invalidateContactVerificationsTx(
   tx: Tx,
@@ -57,35 +70,30 @@ async function transactionWithWebhookWake<T>(callback: (tx: Tx) => Promise<T>): 
   return result;
 }
 
-async function ensurePublicBefiterIdTx(tx: Tx, befiterId: string): Promise<string> {
-  const [existing] = await tx.select().from(publicBefiterIds)
-    .where(eq(publicBefiterIds.befiterId, befiterId)).limit(1);
-  if (existing) return existing.publicBefiterId;
-
-  for (let attempt = 0; attempt < publicBefiterIdAttemptLimit(); attempt += 1) {
-    const candidate = generatePublicBefiterId();
-    const [reserved] = await tx.insert(publicBefiterIds)
-      .values({ publicBefiterId: candidate, befiterId })
-      .onConflictDoNothing()
-      .returning();
-    if (reserved) return reserved.publicBefiterId;
-
-    // A concurrent request may have assigned the ID to this identity while
-    // this transaction was attempting its own reservation.
-    const [assignedToIdentity] = await tx.select().from(publicBefiterIds)
-      .where(eq(publicBefiterIds.befiterId, befiterId)).limit(1);
-    if (assignedToIdentity) return assignedToIdentity.publicBefiterId;
-    // Otherwise the generated public ID collided with another identity; retry.
-  }
-
-  throw new Error("Could not allocate a unique Public BeFiter ID after repeated collisions");
+export async function ensurePublicBefiterIdTx(tx: Tx, befiterId: string): Promise<{ publicBefiterId: string; assigned: boolean }> {
+  return allocatePublicBefiterId({
+    findExisting: async () => {
+      const [existing] = await tx.select().from(publicBefiterIds)
+        .where(eq(publicBefiterIds.befiterId, befiterId)).limit(1);
+      return existing?.publicBefiterId ?? null;
+    },
+    tryReserve: async (candidate) => {
+      const [reserved] = await tx.insert(publicBefiterIds)
+        .values({ publicBefiterId: candidate, befiterId })
+        .onConflictDoNothing()
+        .returning();
+      return reserved?.publicBefiterId ?? null;
+    },
+  });
 }
 
-async function serializeIdentityTx(
+export async function serializeIdentityTx(
   tx: Tx,
   identity: BefiterId,
   links: AppLink[],
 ): Promise<SerializedBefiterIdWithLinks> {
+  const availability = await tx.execute(sql`select to_regclass('public_befiter_ids') is not null as ready`);
+  if (!availability.rows[0]?.ready) return serializeIdentity({ ...identity, appLinks: links });
   const [mapping] = await tx.select().from(publicBefiterIds)
     .where(eq(publicBefiterIds.befiterId, identity.id)).limit(1);
   return serializeIdentity({
@@ -99,6 +107,8 @@ async function serializeIdentityFromDb(
   identity: BefiterId,
   links: AppLink[],
 ): Promise<SerializedBefiterIdWithLinks> {
+  const availability = await db.execute(sql`select to_regclass('public_befiter_ids') is not null as ready`);
+  if (!availability.rows[0]?.ready) return serializeIdentity({ ...identity, appLinks: links });
   const [mapping] = await db.select().from(publicBefiterIds)
     .where(eq(publicBefiterIds.befiterId, identity.id)).limit(1);
   return serializeIdentity({
@@ -119,7 +129,7 @@ function buildEnvelopeJson(eventType: WebhookEventType, eventId: string, data: R
   });
 }
 
-async function insertWebhookEventsTx(
+export async function insertWebhookEventsTx(
   tx: Tx,
   eventType: WebhookEventType,
   data: Record<string, unknown>,
@@ -481,8 +491,8 @@ export class DatabaseStorage implements IStorage {
   }
 
   async ensureAppLink(befiterId: string, appName: string, appUserId: string): Promise<void> {
-    await db.transaction(async (tx) => {
-      await ensurePublicBefiterIdTx(tx, befiterId);
+    await db.transaction(async tx => {
+      await assertLegacyContactMutationAllowed(tx, befiterId);
       await tx.insert(appLinks).values({ befiterId, appName, appUserId }).onConflictDoNothing();
     });
   }
@@ -531,6 +541,7 @@ export class DatabaseStorage implements IStorage {
 
   async clearRejectedEmail(befiterId: string, newEmail: string, adminUsername: string): Promise<SerializedBefiterIdWithLinks> {
     return await transactionWithWebhookWake(async (tx) => {
+      await assertLegacyContactMutationAllowed(tx, befiterId);
       const [existing] = await tx.select().from(befiterIds).where(eq(befiterIds.id, befiterId)).limit(1);
       if (!existing) throw new IdentityNotFoundError();
       const e = newEmail.trim().toLowerCase();
@@ -578,7 +589,7 @@ export class DatabaseStorage implements IStorage {
         .where(eq(befiterIds.email, data.email.toLowerCase())).limit(1);
 
       if (existingByEmail) {
-        await ensurePublicBefiterIdTx(tx, existingByEmail.id);
+        await assertLegacyContactMutationAllowed(tx, existingByEmail.id);
         // Never overwrite an existing real phone with a quarantine placeholder
         // (`unknown-…`). If the incoming phone is a placeholder, treat phone
         // as "no change" for an already-known identity.
@@ -647,7 +658,6 @@ export class DatabaseStorage implements IStorage {
         identityTag: "member",
         rejectedEmailAtIntake: rejectedEmail,
       }).returning();
-      await ensurePublicBefiterIdTx(tx, newIdentity.id);
 
       if (newIdentity.dateOfBirth) {
         await tx.insert(identityUpdates).values([
@@ -725,6 +735,7 @@ export class DatabaseStorage implements IStorage {
   async patchIdentity(befiterId: string, data: PatchBefiterId, appName: string, opts?: { metadata?: Record<string, unknown> }): Promise<SerializedBefiterIdWithLinks> {
    const metadata = opts?.metadata ?? {};
    return await transactionWithWebhookWake(async (tx) => {
+    if (data.phone !== undefined || data.email !== undefined) await assertLegacyContactMutationAllowed(tx, befiterId);
     const [existing] = await tx.select().from(befiterIds).where(eq(befiterIds.id, befiterId)).limit(1);
     if (!existing) throw new IdentityNotFoundError();
 
@@ -924,7 +935,20 @@ export class DatabaseStorage implements IStorage {
       const [existing] = await tx.select().from(befiterIds).where(eq(befiterIds.id, befiterId)).limit(1);
       if (!existing) throw new IdentityNotFoundError();
 
-      const { id, createdAt, identityTag, previousPhones, ...updateData } = data as BefiterId;
+      const {
+        id,
+        createdAt,
+        identityTag,
+        previousPhones,
+        publicBefiterId: _publicBefiterId,
+        appLinks: _appLinks,
+        ...updateData
+      } = data as BefiterId & { publicBefiterId?: string | null; appLinks?: AppLink[] };
+      const emailChanged = updateData.email !== undefined && updateData.email !== existing.email;
+      const phoneChanged = updateData.currentPhone !== undefined && updateData.currentPhone !== existing.currentPhone;
+      if (emailChanged || phoneChanged) {
+        await assertLegacyContactMutationAllowed(tx, befiterId);
+      }
       const appName = `__admin__:${adminUsername}`;
 
       const auditEntries: { befiterId: string; appName: string; fieldChanged: string; oldValue: string | null; newValue: string | null }[] = [];
@@ -971,7 +995,7 @@ export class DatabaseStorage implements IStorage {
 
   async linkApp(befiterId: string, appName: string, appUserId: string): Promise<AppLink> {
     return await transactionWithWebhookWake(async (tx) => {
-      await ensurePublicBefiterIdTx(tx, befiterId);
+      await assertLegacyContactMutationAllowed(tx, befiterId);
       const [link] = await tx.insert(appLinks).values({ befiterId, appName, appUserId }).returning();
       const [identityRow] = await tx.select().from(befiterIds).where(eq(befiterIds.id, befiterId)).limit(1);
       const links = await tx.select().from(appLinks).where(eq(appLinks.befiterId, befiterId));
@@ -1196,14 +1220,17 @@ export class DatabaseStorage implements IStorage {
   async deleteIdentity(befiterId: string, adminUsername: string): Promise<void> {
     await db.transaction(async (tx) => {
       const [existing] = await tx.select().from(befiterIds).where(eq(befiterIds.id, befiterId)).limit(1);
-      const [publicId] = await tx.select().from(publicBefiterIds)
-        .where(eq(publicBefiterIds.befiterId, befiterId)).limit(1);
-      if (publicId) throw new IdentityPermanentError();
+      const availability = await tx.execute(sql`select to_regclass('public.public_befiter_ids') is not null as ready`);
+      if (availability.rows[0]?.ready) {
+        const [publicId] = await tx.select().from(publicBefiterIds)
+          .where(eq(publicBefiterIds.befiterId, befiterId)).limit(1);
+        if (publicId) throw new IdentityPermanentError();
+      }
 
       // Archive the full mutation history to admin_audit_log before deletion
       // so per-field change records survive even after identity_updates rows are removed
       const history = await tx.select().from(identityUpdates).where(eq(identityUpdates.befiterId, befiterId));
-      const archiveRows = history.map(row => ({
+      const archiveRows: (typeof adminAuditLog.$inferInsert)[] = history.map(row => ({
         action: "identity.history" as const,
         befiterId,
         adminUsername,
