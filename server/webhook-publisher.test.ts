@@ -2,9 +2,29 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import test from "node:test";
 import { buildWebhookDelivery, signWebhookPayload } from "./webhook-publisher";
+import { normalizeWebhookTimestamp } from "./webhook-schedule";
 
 const secret = "synthetic-webhook-secret";
 const timestamp = String(Math.floor(Date.now() / 1000));
+
+test("webhook retry timestamps normalize PostgreSQL values as UTC", () => {
+  assert.equal(
+    normalizeWebhookTimestamp("2026-12-17 15:11:19.855809")?.toISOString(),
+    "2026-12-17T15:11:19.855Z",
+  );
+  assert.equal(
+    normalizeWebhookTimestamp("2026-12-17 15:11:19")?.toISOString(),
+    "2026-12-17T15:11:19.000Z",
+  );
+  assert.equal(
+    normalizeWebhookTimestamp("2026-12-17T15:11:19.855Z")?.toISOString(),
+    "2026-12-17T15:11:19.855Z",
+  );
+  assert.throws(
+    () => normalizeWebhookTimestamp("not-a-timestamp"),
+    /Invalid webhook retry timestamp returned by the database/,
+  );
+});
 
 function passesSocialWebhookContract(delivery: { body: string; headers: Record<string, string> }): boolean {
   const ts = Number.parseInt(delivery.headers["X-Befiter-Timestamp"] ?? "", 10);
