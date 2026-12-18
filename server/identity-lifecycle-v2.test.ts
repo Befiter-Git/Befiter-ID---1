@@ -25,7 +25,12 @@ import {
   generatePublicBefiterId,
   isValidPublicBefiterId,
 } from "./public-befiter-id";
-import { IdentityPermanentError, IdentityV2RequiredError, storage } from "./storage";
+import {
+  IdentityAssociationConflictError,
+  IdentityPermanentError,
+  IdentityV2RequiredError,
+  storage,
+} from "./storage";
 
 test("Public BeFiter ID format and allocator handle idempotency, collisions, concurrency, and exhaustion", async () => {
   const generated = generatePublicBefiterId();
@@ -610,6 +615,89 @@ test("end-to-end v2 identity lifecycle: Store bulk approval, Social WhatsApp sig
     const emailOnlyLink = emailOnlyCreateRes.json.identity.appLinks.find((l: any) => l.appName === "befiter_store");
     assert.equal(emailOnlyLink.metadata.unverifiedEmail, emailOnlyEmail);
     assert.equal(isValidPublicBefiterId(emailOnlyCreateRes.json.identity.publicBefiterId), true);
+
+    // Repeated app-link requests are idempotent, while either unique-key
+    // conflict fails closed instead of silently returning a false link.
+    const retrySocialUserId = `legacy-social-linked-${runId}`;
+    const firstLink = await storage.linkApp(legacyIdentityId, "befiter_com", retrySocialUserId);
+    const firstLinkEvents = (await db.select().from(webhookEvents)).filter((event) => {
+      if (event.eventType !== "identity.app_linked" || event.createdAt < startedAt) return false;
+      const payload = JSON.parse(event.payload);
+      return payload.data?.identity?.id === legacyIdentityId
+        && payload.data?.app_user_id === retrySocialUserId;
+    });
+    assert.equal(firstLinkEvents.length, 2);
+
+    const retriedLink = await storage.linkApp(legacyIdentityId, "befiter_com", retrySocialUserId);
+    assert.equal(retriedLink.id, firstLink.id);
+    const retriedLinkEvents = (await db.select().from(webhookEvents)).filter((event) => {
+      if (event.eventType !== "identity.app_linked" || event.createdAt < startedAt) return false;
+      const payload = JSON.parse(event.payload);
+      return payload.data?.identity?.id === legacyIdentityId
+        && payload.data?.app_user_id === retrySocialUserId;
+    });
+    assert.equal(retriedLinkEvents.length, 2);
+    const ensuredSocialUserId = `legacy-social-ensured-${runId}`;
+    await storage.ensureAppLink(emailOnlyIdentityId, "befiter_com", ensuredSocialUserId);
+    await storage.ensureAppLink(emailOnlyIdentityId, "befiter_com", ensuredSocialUserId);
+    const ensuredSocialLinks = await db.select().from(appLinks).where(and(
+      eq(appLinks.appName, "befiter_com"),
+      eq(appLinks.appUserId, ensuredSocialUserId),
+    ));
+    assert.equal(ensuredSocialLinks.length, 1);
+    assert.equal(ensuredSocialLinks[0].befiterId, emailOnlyIdentityId);
+    const ensuredLinkEvents = (await db.select().from(webhookEvents)).filter((event) => {
+      if (event.eventType !== "identity.app_linked" || event.createdAt < startedAt) return false;
+      const payload = JSON.parse(event.payload);
+      return payload.data?.identity?.id === emailOnlyIdentityId
+        && payload.data?.app_user_id === ensuredSocialUserId;
+    });
+    assert.equal(ensuredLinkEvents.length, 2);
+    await assert.rejects(
+      () => storage.ensureAppLink(legacyIdentityId, "befiter_store", `different-store-user-${runId}`),
+      IdentityAssociationConflictError,
+    );
+    await assert.rejects(
+      () => storage.ensureAppLink(emailOnlyIdentityId, "befiter_com", retrySocialUserId),
+      IdentityAssociationConflictError,
+    );
+
+    // Concurrent retries for one app-local user serialize through identity
+    // creation and return the same central UUID and permanent Public ID.
+    const concurrentLegacyUserId = `legacy-concurrent-${runId}`;
+    const concurrentLegacyPayload = {
+      appUserId: concurrentLegacyUserId,
+      fullName: "Concurrent Legacy Member",
+      email: `concurrent-legacy-${runId}@example.test`,
+      currentPhone: `+1202553${Math.floor(1000 + Math.random() * 8999)}`,
+    };
+    const [legacyConcurrentA, legacyConcurrentB] = await Promise.all([
+      apiRequest("POST", "/api/identity/create", storeKey, concurrentLegacyPayload),
+      apiRequest("POST", "/api/identity/create", storeKey, concurrentLegacyPayload),
+    ]);
+    assert.deepEqual([legacyConcurrentA.status, legacyConcurrentB.status].sort(), [200, 201]);
+    assert.equal(legacyConcurrentA.json.identity.id, legacyConcurrentB.json.identity.id);
+    assert.equal(
+      legacyConcurrentA.json.identity.publicBefiterId,
+      legacyConcurrentB.json.identity.publicBefiterId,
+    );
+    assert.equal(isValidPublicBefiterId(legacyConcurrentA.json.identity.publicBefiterId), true);
+    const concurrentLegacyIdentityId = legacyConcurrentA.json.identity.id as string;
+    createdIdentityIds.push(concurrentLegacyIdentityId);
+    const concurrentLinks = await db.select().from(appLinks).where(and(
+      eq(appLinks.appName, "befiter_store"),
+      eq(appLinks.appUserId, concurrentLegacyUserId),
+    ));
+    assert.equal(concurrentLinks.length, 1);
+    assert.equal(concurrentLinks[0].befiterId, concurrentLegacyIdentityId);
+    const concurrentPublicIds = await db.select().from(publicBefiterIds)
+      .where(eq(publicBefiterIds.befiterId, concurrentLegacyIdentityId));
+    assert.equal(concurrentPublicIds.length, 1);
+    const concurrentCreateEvents = (await db.select().from(webhookEvents)).filter((event) => {
+      if (event.eventType !== "identity.created" || event.createdAt < startedAt) return false;
+      return JSON.parse(event.payload).data?.identity?.id === concurrentLegacyIdentityId;
+    });
+    assert.equal(concurrentCreateEvents.length, 2);
 
     // 13b. Admin profile edit on a v2 identity with unchanged email/phone/publicBefiterId succeeds
     //      without logging a spurious publicBefiterId audit entry; changing email is blocked.

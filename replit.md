@@ -125,9 +125,9 @@ Whenever an identity is created, updated, or linked to an app, this service publ
 - **Channels & secrets**:
   - `com` channel uses `WEBHOOK_SECRET_ID_TO_COM` and `BEFITER_COM_WEBHOOK_URL`
   - `store` channel uses `BEFITER_ID_WEBHOOK_SECRET` and `BEFITER_STORE_WEBHOOK_URL`
-  - If a channel's URL or secret is missing, events for it are recorded but skipped (`last_error: channel_not_configured`) and retried per the schedule.
+- If a channel's URL or secret is missing, events stay pending (`last_error: channel_not_configured`) and are checked again every 30 minutes without consuming a delivery attempt.
 - **Worker**: runs every 30 s, claims due events (`status=pending AND next_attempt_at <= now()`), POSTs with 15 s timeout.
-- **Retry schedule**: 1 m → 5 m → 15 m → 1 h → 6 h, then `dead`. Retried automatically on 5xx, network errors, and any non-2xx.
+- **Retry schedule**: transient network, auth/configuration (401/403), timeout/rate-limit (408/429), and 5xx failures retry with backoff from 1 m → 5 m → 15 m → 1 h → 6 h, capped at 24 h. These remain pending until delivery; permanent 4xx responses move to `dead`.
 - **Admin UI hooks**: `GET /admin/webhooks?status=&limit=` lists events; `POST /admin/webhooks/:id/retry` requeues.
 
 ### Required env vars for production

@@ -161,6 +161,67 @@ export class IdentityAssociationConflictError extends Error {
   constructor() { super("The application user is already associated with a different central identity"); }
 }
 
+type EnsureAppLinkResult = { link: AppLink; inserted: boolean };
+
+async function ensureAppLinkTx(
+  tx: Tx,
+  befiterId: string,
+  appName: string,
+  appUserId: string,
+  metadata?: Record<string, unknown>,
+): Promise<EnsureAppLinkResult> {
+  const [linkByAppUser] = await tx.select().from(appLinks).where(and(
+    eq(appLinks.appName, appName),
+    eq(appLinks.appUserId, appUserId),
+  )).limit(1);
+  const [linkByIdentityApp] = await tx.select().from(appLinks).where(and(
+    eq(appLinks.befiterId, befiterId),
+    eq(appLinks.appName, appName),
+  )).limit(1);
+
+  if (linkByAppUser && linkByAppUser.befiterId !== befiterId) {
+    throw new IdentityAssociationConflictError();
+  }
+  if (linkByIdentityApp && linkByIdentityApp.appUserId !== appUserId) {
+    throw new IdentityAssociationConflictError();
+  }
+  if (linkByAppUser && linkByIdentityApp && linkByAppUser.id !== linkByIdentityApp.id) {
+    throw new IdentityAssociationConflictError();
+  }
+
+  const existing = linkByAppUser ?? linkByIdentityApp;
+  if (existing) return { link: existing, inserted: false };
+
+  const [inserted] = await tx.insert(appLinks).values({
+    befiterId,
+    appName,
+    appUserId,
+    ...(metadata ? { metadata } : {}),
+  }).onConflictDoNothing().returning();
+  if (inserted) return { link: inserted, inserted: true };
+
+  // A concurrent writer may have won either unique constraint. Re-read both
+  // keys and only treat an exact match as an idempotent retry.
+  const [racedByAppUser] = await tx.select().from(appLinks).where(and(
+    eq(appLinks.appName, appName),
+    eq(appLinks.appUserId, appUserId),
+  )).limit(1);
+  const [racedByIdentityApp] = await tx.select().from(appLinks).where(and(
+    eq(appLinks.befiterId, befiterId),
+    eq(appLinks.appName, appName),
+  )).limit(1);
+  if (
+    racedByAppUser
+    && racedByIdentityApp
+    && racedByAppUser.id === racedByIdentityApp.id
+    && racedByAppUser.befiterId === befiterId
+    && racedByAppUser.appUserId === appUserId
+  ) {
+    return { link: racedByAppUser, inserted: false };
+  }
+  throw new IdentityAssociationConflictError();
+}
+
 export class IdentityNotFoundError extends Error {
   code = "IDENTITY_NOT_FOUND" as const;
   constructor() { super("Identity not found"); }
@@ -464,6 +525,7 @@ export interface IStorage {
   getNextPendingWebhookAt(): Promise<Date | undefined>;
   markWebhookDelivered(id: string): Promise<void>;
   markWebhookFailed(id: string, errorMsg: string, nextAttemptAt: Date | null): Promise<void>;
+  deferWebhookEvent(id: string, errorMsg: string, nextAttemptAt: Date): Promise<void>;
   markWebhookDead(id: string, errorMsg: string): Promise<void>;
   requeueWebhookEvent(id: string): Promise<void>;
   listWebhookEvents(status: string | undefined, limit: number): Promise<WebhookEvent[]>;
@@ -496,9 +558,21 @@ export class DatabaseStorage implements IStorage {
   }
 
   async ensureAppLink(befiterId: string, appName: string, appUserId: string): Promise<void> {
-    await db.transaction(async tx => {
+    await transactionWithWebhookWake(async tx => {
       await assertLegacyContactMutationAllowed(tx, befiterId);
-      await tx.insert(appLinks).values({ befiterId, appName, appUserId }).onConflictDoNothing();
+      const ensured = await ensureAppLinkTx(tx, befiterId, appName, appUserId);
+      if (!ensured.inserted) return;
+      const [identityRow] = await tx.select().from(befiterIds)
+        .where(eq(befiterIds.id, befiterId)).limit(1);
+      if (!identityRow) throw new IdentityNotFoundError();
+      const links = await tx.select().from(appLinks).where(eq(appLinks.befiterId, befiterId));
+      const identity = await serializeIdentityTx(tx, identityRow, links);
+      await insertWebhookEventsTx(tx, "identity.app_linked", {
+        source_app: appName,
+        app_name: appName,
+        app_user_id: appUserId,
+        identity,
+      });
     });
   }
 
@@ -590,6 +664,12 @@ export class DatabaseStorage implements IStorage {
     const metadata = opts?.metadata ?? {};
     const rejectedEmail = opts?.rejectedEmailAtIntake ?? null;
     return await transactionWithWebhookWake(async (tx) => {
+      // Serialize requests for the same application-local user. Unique indexes
+      // remain the final guard, while the lock lets a retry observe and return
+      // the first committed UUID/Public ID instead of failing mid-creation.
+      await tx.execute(sql`select pg_advisory_xact_lock(
+        hashtextextended(${`identity-create:${appName}:${appUserId}`}, 0)
+      )`);
       const normalizedEmail = typeof data.email === "string" && data.email.trim()
         ? data.email.trim().toLowerCase()
         : null;
@@ -648,15 +728,9 @@ export class DatabaseStorage implements IStorage {
           await tx.insert(identityUpdates).values(auditEntries);
         }
 
-        const [existingLink] = await tx.select().from(appLinks)
-          .where(and(eq(appLinks.befiterId, existingIdentity.id), eq(appLinks.appName, appName)))
-          .limit(1);
-        if (existingLink && existingLink.appUserId !== appUserId) {
-          throw new IdentityAssociationConflictError();
-        }
-        const linkInserted = !existingLink;
+        const ensuredLink = await ensureAppLinkTx(tx, existingIdentity.id, appName, appUserId, metadata);
+        const linkInserted = ensuredLink.inserted;
         if (linkInserted) {
-          await tx.insert(appLinks).values({ befiterId: existingIdentity.id, appName, appUserId, metadata });
           if (metadata && "fitnessGoals" in metadata) {
             await this.mirrorFitnessGoalsToLegacyTx(tx, existingIdentity.id);
           }
@@ -725,7 +799,7 @@ export class DatabaseStorage implements IStorage {
         ]);
       }
 
-      await tx.insert(appLinks).values({ befiterId: newIdentity.id, appName, appUserId, metadata });
+      await ensureAppLinkTx(tx, newIdentity.id, appName, appUserId, metadata);
       if (metadata && "fitnessGoals" in metadata) {
         await this.mirrorFitnessGoalsToLegacyTx(tx, newIdentity.id);
       }
@@ -1048,8 +1122,11 @@ export class DatabaseStorage implements IStorage {
   async linkApp(befiterId: string, appName: string, appUserId: string): Promise<AppLink> {
     return await transactionWithWebhookWake(async (tx) => {
       await assertLegacyContactMutationAllowed(tx, befiterId);
-      const [link] = await tx.insert(appLinks).values({ befiterId, appName, appUserId }).returning();
       const [identityRow] = await tx.select().from(befiterIds).where(eq(befiterIds.id, befiterId)).limit(1);
+      if (!identityRow) throw new IdentityNotFoundError();
+      const ensuredLink = await ensureAppLinkTx(tx, befiterId, appName, appUserId);
+      const { link } = ensuredLink;
+      if (!ensuredLink.inserted) return link;
       const links = await tx.select().from(appLinks).where(eq(appLinks.befiterId, befiterId));
       const identity = await serializeIdentityTx(tx, identityRow, links);
       await insertWebhookEventsTx(tx, "identity.app_linked", {
@@ -1736,6 +1813,15 @@ export class DatabaseStorage implements IStorage {
       attempts: sql`${webhookEvents.attempts} + 1`,
       lastError: errorMsg,
       nextAttemptAt: nextAttemptAt ?? new Date(Date.now() + 365 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(),
+    }).where(eq(webhookEvents.id, id));
+  }
+
+  async deferWebhookEvent(id: string, errorMsg: string, nextAttemptAt: Date): Promise<void> {
+    await db.update(webhookEvents).set({
+      status: "pending",
+      lastError: errorMsg,
+      nextAttemptAt,
       updatedAt: new Date(),
     }).where(eq(webhookEvents.id, id));
   }

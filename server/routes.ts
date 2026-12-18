@@ -122,6 +122,13 @@ function contactMatchConflict(res: Response) {
   });
 }
 
+function identityAssociationConflict(res: Response) {
+  return res.status(409).json({
+    error: "The application user and central identity are already associated with different records",
+    code: "IDENTITY_ASSOCIATION_CONFLICT",
+  });
+}
+
 export async function registerRoutes(httpServer: Server, app: Express): Promise<Server> {
   registerIdentityV2Routes(app);
   app.use(sessionMiddleware);
@@ -383,6 +390,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       return res.json({ found: false });
     } catch (err) {
+      if (err instanceof IdentityAssociationConflictError) return identityAssociationConflict(res);
       console.error(err);
       return res.status(500).json({ error: "Lookup failed" });
     }
@@ -733,7 +741,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return res.status(409).json({ error: err.message, code: err.code });
       }
       if (err instanceof IdentityAssociationConflictError) {
-        return contactMatchConflict(res);
+        return identityAssociationConflict(res);
       }
       console.error(err);
       return res.status(500).json({ error: "Failed to create identity" });
@@ -943,7 +951,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return res.status(409).json({ error: "Email already in use" });
       }
       if (err instanceof IdentityAssociationConflictError) {
-        return contactMatchConflict(res);
+        return identityAssociationConflict(res);
       }
       console.error(err);
       return res.status(500).json({ error: "Failed to upsert identity" });
@@ -1106,17 +1114,20 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
 
       const alreadyLinked = existing.appLinks.find(l => l.appName === req.appName);
-      if (alreadyLinked) {
-        return res.status(409).json({ error: "This app is already linked to this identity" });
+      if (alreadyLinked && alreadyLinked.appUserId !== appUserId) {
+        return identityAssociationConflict(res);
       }
 
       await storage.linkApp(req.params.befiterId, req.appName!, appUserId);
       const identity = await storage.getIdentity(req.params.befiterId);
-      return res.status(201).json({ identity: identity ? scopeFitnessGoalsToApp(identity, req.appName!) : identity });
+      return res.status(alreadyLinked ? 200 : 201).json({
+        identity: identity ? scopeFitnessGoalsToApp(identity, req.appName!) : identity,
+      });
     } catch (err) {
       if (err instanceof IdentityV2RequiredError) {
         return res.status(409).json({ error: err.message, code: err.code });
       }
+      if (err instanceof IdentityAssociationConflictError) return identityAssociationConflict(res);
       console.error(err);
       return res.status(500).json({ error: "Failed to link app" });
     }

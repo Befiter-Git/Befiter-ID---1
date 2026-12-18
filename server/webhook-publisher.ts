@@ -10,11 +10,22 @@ const RETRY_SCHEDULE_MS = [
   60 * 60 * 1000,
   6 * 60 * 60 * 1000,
 ];
+const CONFIG_RECHECK_MS = 30 * 60 * 1000;
+const MAX_TRANSIENT_RETRY_MS = 24 * 60 * 60 * 1000;
 const WEBHOOK_BATCH_SIZE = 20;
 const DATABASE_ERROR_RETRY_MS = 6 * 60 * 1000;
 
 export function getWebhookRetryDelayMs(attemptIndex: number): number | undefined {
-  return RETRY_SCHEDULE_MS[attemptIndex];
+  if (!Number.isInteger(attemptIndex) || attemptIndex < 0) return undefined;
+  return RETRY_SCHEDULE_MS[attemptIndex] ?? MAX_TRANSIENT_RETRY_MS;
+}
+
+export function getWebhookConfigRetryDelayMs(): number {
+  return CONFIG_RECHECK_MS;
+}
+
+export function isRetryableWebhookStatus(status: number): boolean {
+  return status === 401 || status === 403 || status === 408 || status === 429 || status >= 500;
 }
 
 interface ChannelConfig {
@@ -147,7 +158,11 @@ async function deliverOne(event: WebhookEvent): Promise<void> {
   const cfg = channelConfig(destination);
 
   if (!cfg.url || !cfg.secret) {
-    await scheduleRetry(event, "channel_not_configured");
+    await storage.deferWebhookEvent(
+      event.id,
+      "channel_not_configured",
+      new Date(Date.now() + getWebhookConfigRetryDelayMs()),
+    );
     return;
   }
 
@@ -173,15 +188,16 @@ async function deliverOne(event: WebhookEvent): Promise<void> {
   }
 
   const bodyText = await response.text().catch(() => "");
-  await scheduleRetry(event, `http_${response.status}: ${bodyText.slice(0, 200)}`);
+  const errorMessage = `http_${response.status}: ${bodyText.slice(0, 200)}`;
+  if (isRetryableWebhookStatus(response.status)) {
+    await scheduleRetry(event, errorMessage);
+  } else {
+    await storage.markWebhookDead(event.id, errorMessage);
+  }
 }
 
 async function scheduleRetry(event: WebhookEvent, errorMsg: string): Promise<void> {
   const nextAttemptIndex = event.attempts;
-  if (nextAttemptIndex >= RETRY_SCHEDULE_MS.length) {
-    await storage.markWebhookDead(event.id, errorMsg);
-    return;
-  }
   const delayMs = getWebhookRetryDelayMs(nextAttemptIndex)!;
   const nextAt = new Date(Date.now() + delayMs);
   await storage.markWebhookFailed(event.id, errorMsg, nextAt);

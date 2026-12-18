@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import test from "node:test";
 import { z } from "zod";
-import { buildWebhookDelivery, getWebhookRetryDelayMs } from "./webhook-publisher";
+import {
+  buildWebhookDelivery,
+  getWebhookConfigRetryDelayMs,
+  getWebhookRetryDelayMs,
+  isRetryableWebhookStatus,
+} from "./webhook-publisher";
 import { normalizeWebhookTimestamp } from "./webhook-schedule";
 
 const secret = "synthetic-webhook-secret";
@@ -293,10 +298,22 @@ test("Store delivery falls back to the persisted event ID when payload ID is mis
   assert.equal(delivery.headers["X-Befiter-Event-Id"], event.eventId);
 });
 
-test("webhook retry delays and terminal attempt remain unchanged", () => {
+test("webhook retries keep transient failures pending with a capped backoff", () => {
   assert.deepEqual(
-    [0, 1, 2, 3, 4].map((attempt) => getWebhookRetryDelayMs(attempt)),
-    [60_000, 300_000, 900_000, 3_600_000, 21_600_000],
+    [0, 1, 2, 3, 4, 5].map((attempt) => getWebhookRetryDelayMs(attempt)),
+    [60_000, 300_000, 900_000, 3_600_000, 21_600_000, 86_400_000],
   );
-  assert.equal(getWebhookRetryDelayMs(5), undefined);
+  assert.equal(getWebhookRetryDelayMs(100), 86_400_000);
+  assert.equal(getWebhookRetryDelayMs(-1), undefined);
+  assert.equal(getWebhookRetryDelayMs(1.5), undefined);
+  assert.equal(getWebhookConfigRetryDelayMs(), 30 * 60 * 1000);
+});
+
+test("webhook response classification retries recoverable receiver/configuration failures", () => {
+  for (const status of [401, 403, 408, 429, 500, 503]) {
+    assert.equal(isRetryableWebhookStatus(status), true, `HTTP ${status} should retry`);
+  }
+  for (const status of [400, 404, 409, 422]) {
+    assert.equal(isRetryableWebhookStatus(status), false, `HTTP ${status} should be terminal`);
+  }
 });
