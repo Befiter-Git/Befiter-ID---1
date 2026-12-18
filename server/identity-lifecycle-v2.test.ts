@@ -499,6 +499,28 @@ test("end-to-end v2 identity lifecycle: Store bulk approval, Social WhatsApp sig
     const legacyIdentityId = legacyCreateRes.json.identity.id as string;
     createdIdentityIds.push(legacyIdentityId);
     assert.equal(isValidPublicBefiterId(legacyCreateRes.json.identity.publicBefiterId), true);
+    assert.equal(legacyCreateRes.json.identity.email, null);
+    const legacyLink = legacyCreateRes.json.identity.appLinks.find((l: any) => l.appName === "befiter_store");
+    assert.equal(legacyLink.metadata.unverifiedEmail, `legacy-${runId}@example.test`);
+
+    const legacyCreateRetry = await apiRequest("POST", "/api/identity/create", storeKey, {
+      appUserId: `legacy-u-${runId}`,
+      fullName: "Legacy Member",
+      email: `legacy-${runId}@example.test`,
+      currentPhone: legacyPhone,
+    });
+    assert.equal(legacyCreateRetry.status, 200);
+    assert.equal(legacyCreateRetry.json.identity.id, legacyIdentityId);
+    assert.equal(legacyCreateRetry.json.identity.publicBefiterId, legacyCreateRes.json.identity.publicBefiterId);
+    assert.equal(legacyCreateRetry.json.identity.email, null);
+
+    const unverifiedEmailLookup = await apiRequest(
+      "GET",
+      `/api/identity/lookup?email=${encodeURIComponent(`legacy-${runId}@example.test`)}`,
+      socialKey,
+    );
+    assert.equal(unverifiedEmailLookup.status, 200);
+    assert.equal(unverifiedEmailLookup.json.found, false);
 
     // 13a. Task #43 regression: missing email stays NULL (never quarantine...@befiter.invalid),
     //      verified phone via phone/currentPhone is preserved (never unknown-*), Public ID is assigned,
@@ -517,6 +539,40 @@ test("end-to-end v2 identity lifecycle: Store bulk approval, Social WhatsApp sig
     assert.equal(upsertNoEmailRes.json.identity.email, null);
     assert.equal(upsertNoEmailRes.json.identity.currentPhone, noEmailPhone);
     assert.equal(isValidPublicBefiterId(noEmailPublicId), true);
+
+    // Legacy upsert keeps a syntactically valid but unverified email in the
+    // caller's app metadata, never in the central email column.
+    const upsertEmail = `upsert-unverified-${runId}@example.test`;
+    const upsertEmailPhone = `+1202562${Math.floor(1000 + Math.random() * 8999)}`;
+    const upsertEmailRes = await apiRequest("PUT", "/api/identity/upsert", socialKey, {
+      appUserId: `social-email-${runId}`,
+      fullName: "Unverified Email Member",
+      phone: upsertEmailPhone,
+      email: upsertEmail,
+    });
+    assert.equal(upsertEmailRes.status, 201);
+    const upsertEmailIdentityId = upsertEmailRes.json.identity.id as string;
+    const upsertEmailPublicId = upsertEmailRes.json.identity.publicBefiterId as string;
+    createdIdentityIds.push(upsertEmailIdentityId);
+    assert.equal(upsertEmailRes.json.identity.email, null);
+    assert.equal(upsertEmailRes.json.identity.currentPhone, upsertEmailPhone);
+    const upsertEmailLink = upsertEmailRes.json.identity.appLinks.find((l: any) => l.appName === "befiter_com");
+    assert.equal(upsertEmailLink.metadata.unverifiedEmail, upsertEmail);
+
+    const upsertEmailRetry = await apiRequest("PUT", "/api/identity/upsert", socialKey, {
+      appUserId: `social-email-${runId}`,
+      fullName: "Unverified Email Member",
+      phone: upsertEmailPhone,
+      email: upsertEmail,
+    });
+    assert.equal(upsertEmailRetry.status, 200);
+    assert.equal(upsertEmailRetry.json.identity.id, upsertEmailIdentityId);
+    assert.equal(upsertEmailRetry.json.identity.publicBefiterId, upsertEmailPublicId);
+    assert.equal(upsertEmailRetry.json.identity.email, null);
+    assert.equal(
+      upsertEmailRetry.json.identity.appLinks.find((l: any) => l.appName === "befiter_com").metadata.unverifiedEmail,
+      upsertEmail,
+    );
 
     // Retrying upsert for the same appUserId is idempotent and preserves UUID + Public ID
     const upsertRetryRes = await apiRequest("PUT", "/api/identity/upsert", socialKey, {
@@ -549,8 +605,10 @@ test("end-to-end v2 identity lifecycle: Store bulk approval, Social WhatsApp sig
     assert.equal(emailOnlyCreateRes.status, 201);
     const emailOnlyIdentityId = emailOnlyCreateRes.json.identity.id as string;
     createdIdentityIds.push(emailOnlyIdentityId);
-    assert.equal(emailOnlyCreateRes.json.identity.email, emailOnlyEmail);
+    assert.equal(emailOnlyCreateRes.json.identity.email, null);
     assert.equal(emailOnlyCreateRes.json.identity.currentPhone, null);
+    const emailOnlyLink = emailOnlyCreateRes.json.identity.appLinks.find((l: any) => l.appName === "befiter_store");
+    assert.equal(emailOnlyLink.metadata.unverifiedEmail, emailOnlyEmail);
     assert.equal(isValidPublicBefiterId(emailOnlyCreateRes.json.identity.publicBefiterId), true);
 
     // 13b. Admin profile edit on a v2 identity with unchanged email/phone/publicBefiterId succeeds

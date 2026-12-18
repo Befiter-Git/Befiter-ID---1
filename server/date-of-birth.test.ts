@@ -15,9 +15,11 @@ import {
   isValidDateOfBirth,
   publicBefiterIds,
   webhookEvents,
+  type InsertBefiterId,
 } from "@shared/schema";
 import { db, pool } from "./db";
 import { registerRoutes } from "./routes";
+import { storage } from "./storage";
 import {
   dateOfBirthUpdateRequestSchema,
   isDateOfBirthApp,
@@ -135,17 +137,24 @@ test("end-to-end DOB workflow: Social, Store, unauthorized callers, validation, 
     const socialUserId = `social-dob-${runId}`;
     const storeUserId = `store-dob-${runId}`;
 
-    // 1. Create an identity without DOB via Store, and link Social
-    const createRes = await apiRequest("POST", "/api/identity/create", storeKey, {
-      appUserId: storeUserId,
+    // 1. Seed an identity and its app-scoped email attestation for the
+    //    explicit email-and-phone app-link contract, then link Social.
+    const created = await storage.createOrUpdateIdentity({
       fullName: "Synthetic DOB Member",
       email,
       currentPhone: phone,
-    });
-    assert.equal(createRes.status, 201);
-    const befiterId = createRes.json.identity.id as string;
+    } as InsertBefiterId, "befiter_store", storeUserId);
+    assert.equal(created.created, true);
+    const befiterId = created.identity.id;
     createdIdentityIds.push(befiterId);
-    assert.equal(createRes.json.identity.dateOfBirth, null);
+    assert.equal(created.identity.dateOfBirth, null);
+    await storage.recordContactVerification({
+      befiterId,
+      contactType: "email",
+      contactValue: email,
+      verifiedByApp: "befiter_store",
+      verificationContext: { method: "email_otp", reference: randomUUID() },
+    });
 
     const linkRes = await apiRequest("POST", `/api/identity/${befiterId}/link`, socialKey, {
       appUserId: socialUserId,
@@ -283,7 +292,7 @@ test("end-to-end DOB workflow: Social, Store, unauthorized callers, validation, 
     // 15. Lookup still works and returns the canonical DOB
     const lookupRes = await apiRequest(
       "GET",
-      `/api/identity/lookup?email=${encodeURIComponent(email)}`,
+      `/api/identity/lookup?phone=${encodeURIComponent(phone)}`,
       socialKey,
     );
     assert.equal(lookupRes.status, 200);

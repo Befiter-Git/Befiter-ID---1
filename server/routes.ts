@@ -605,11 +605,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     },
   );
 
-  // Create: smart upsert by email
-  // Email exists + same phone   → return existing, link app (200)
-  // Email exists + diff phone   → update current_phone, move old to previous_phones, link app (200)
-  // Email not found             → create new identity (201)
-  // Phone uniqueness is NOT enforced — phone numbers can be recycled by operators
+  // Create: idempotent by this app's appUserId. Email values from this legacy
+  // endpoint are unverified metadata and cannot attach an app user to an identity.
   app.post("/api/identity/create", apiKeyAuth, writeRateLimiter, async (req: Request, res: Response) => {
     try {
       const warnings: string[] = [];
@@ -681,8 +678,12 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           warnings.push("email_missing");
         }
         cleaned.email = null;
+        delete metadata.unverifiedEmail;
       } else {
-        cleaned.email = rawEmail.toLowerCase();
+        // The legacy endpoint has no email verification evidence. Keep the
+        // value scoped to this app link and leave the central email unset.
+        cleaned.email = null;
+        metadata.unverifiedEmail = rawEmail.toLowerCase();
       }
 
       // Tolerant validation: drop any optional Group B field that fails
@@ -795,11 +796,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (rawEmail && !emailIsValid) {
         delete profileForPatch.email;
         metadata.rejectedEmailAtIntake = rawEmail.slice(0, 254);
+        delete metadata.unverifiedEmail;
         warnings.push("email_quarantined");
       } else if (emailIsValid) {
-        profileForPatch.email = rawEmail.toLowerCase();
+        delete profileForPatch.email;
+        metadata.unverifiedEmail = rawEmail.toLowerCase();
       } else {
         delete profileForPatch.email;
+        delete metadata.unverifiedEmail;
       }
 
       const parseProfile = tolerantParse(
@@ -848,21 +852,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return res.json({ identity: identity ? scopeFitnessGoalsToApp(identity, appName) : identity, matched_by: "appUserId", warnings: warnings.length > 0 ? warnings : undefined });
       }
 
-      if (typeof normalisedProfileData.email === "string") {
-        const byEmail = contactMatches.emailIdentity;
-        if (byEmail) {
-          const existingIdentity = await storage.getIdentity(byEmail.id);
-          const existingAppLink = existingIdentity?.appLinks.find((l) => l.appName === appName);
-          if (existingAppLink && existingAppLink.appUserId !== appUserId) {
-            return contactMatchConflict(res);
-          }
-          await storage.ensureAppLink(byEmail.id, appName, appUserId);
-          if (Object.keys(normalisedProfileData).length > 0 || Object.keys(metadata).length > 0) {
-            await storage.patchIdentity(byEmail.id, normalisedProfileData, appName, { metadata });
-          }
-          const identity = await storage.getIdentity(byEmail.id);
-          return res.json({ identity: identity ? scopeFitnessGoalsToApp(identity, appName) : identity, matched_by: "email", warnings: warnings.length > 0 ? warnings : undefined });
-        }
+      if (contactMatches.emailIdentity) {
+        // A matching but unverified email is not authority to attach this
+        // app user to an existing central identity.
+        return contactMatchConflict(res);
       }
 
       if (typeof normalisedProfileData.phone === "string") {
@@ -913,9 +906,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
 
       let createEmail: string | null = null;
       let rejectedEmail: string | null = null;
-      if (emailIsValid) {
-        createEmail = rawEmail.toLowerCase();
-      } else {
+      if (!emailIsValid) {
         if (rawEmail) {
           rejectedEmail = rawEmail.slice(0, 254);
           metadata.rejectedEmailAtIntake = rejectedEmail;
