@@ -13,6 +13,10 @@ const RETRY_SCHEDULE_MS = [
 const WEBHOOK_BATCH_SIZE = 20;
 const DATABASE_ERROR_RETRY_MS = 6 * 60 * 1000;
 
+export function getWebhookRetryDelayMs(attemptIndex: number): number | undefined {
+  return RETRY_SCHEDULE_MS[attemptIndex];
+}
+
 interface ChannelConfig {
   url: string | undefined;
   secret: string | undefined;
@@ -46,6 +50,53 @@ export function buildWebhookDelivery(
   secret: string,
   ts = Math.floor(Date.now() / 1000).toString(),
 ): { body: string; headers: Record<string, string> } {
+  if (event.destination === "store") {
+    const source = JSON.parse(event.payload) as Record<string, unknown>;
+    const data = source.data && typeof source.data === "object" && !Array.isArray(source.data)
+      ? source.data as Record<string, unknown>
+      : {};
+    const identity = data.identity && typeof data.identity === "object" && !Array.isArray(data.identity)
+      ? data.identity as Record<string, unknown>
+      : {};
+    const eventId = typeof source.event_id === "string" ? source.event_id : event.eventId;
+    const eventType = typeof source.event_type === "string" ? source.event_type : event.eventType;
+    const sourceBefiterId = data.befiter_id ?? data.befiterId ?? identity.id;
+    const storeData = { ...data };
+
+    if (eventType === "identity.updated") {
+      const changedFieldNames = Array.isArray(data.changed_fields)
+        ? data.changed_fields.filter((field): field is string => typeof field === "string")
+        : [];
+      storeData.changedFields = Object.fromEntries(
+        changedFieldNames.map((field) => [field, { old: null, new: identity[field] }]),
+      );
+    }
+
+    const payload = {
+      eventId,
+      eventType,
+      occurredAt: typeof source.occurred_at === "string" ? source.occurred_at : new Date().toISOString(),
+      version: 1,
+      source: "befiter-id",
+      befiterId: typeof sourceBefiterId === "string" ? sourceBefiterId : null,
+      data: storeData,
+    };
+    const body = JSON.stringify(payload);
+    const signature = createHmac("sha256", secret).update(body).digest("hex");
+
+    return {
+      body,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Befiter-Timestamp": ts,
+        "X-Befiter-Signature": `sha256=${signature}`,
+        "X-Befiter-Event-Id": eventId,
+        "X-Befiter-Event-Type": eventType,
+        "X-Befiter-Source": "befiter-id",
+      },
+    };
+  }
+
   if (event.destination === "com") {
     const source = JSON.parse(event.payload) as Record<string, unknown>;
     const data = source.data && typeof source.data === "object" && !Array.isArray(source.data)
@@ -131,7 +182,7 @@ async function scheduleRetry(event: WebhookEvent, errorMsg: string): Promise<voi
     await storage.markWebhookDead(event.id, errorMsg);
     return;
   }
-  const delayMs = RETRY_SCHEDULE_MS[nextAttemptIndex];
+  const delayMs = getWebhookRetryDelayMs(nextAttemptIndex)!;
   const nextAt = new Date(Date.now() + delayMs);
   await storage.markWebhookFailed(event.id, errorMsg, nextAt);
 }
