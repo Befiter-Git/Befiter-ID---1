@@ -63,7 +63,7 @@ export function AdminNav() {
         })}
       </nav>
 
-      <div className="px-3 py-4 border-t border-sidebar-border">
+      <div className="px-3 pt-4 pb-8 border-t border-sidebar-border">
         <button
           data-testid="button-logout"
           onClick={() => logoutMutation.mutate()}
