@@ -349,12 +349,16 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         const fullIdentity = await storage.getIdentity(identity.id);
         const [emailVerification, phoneVerification] = fullIdentity
           ? await Promise.all([
-            storage.getContactVerification(
-              identity.id, "email", fullIdentity.email.trim().toLowerCase(), req.appName!,
-            ),
-            storage.getContactVerification(
-              identity.id, "phone", fullIdentity.currentPhone, req.appName!,
-            ),
+            fullIdentity.email
+              ? storage.getContactVerification(
+                identity.id, "email", fullIdentity.email.trim().toLowerCase(), req.appName!,
+              )
+              : Promise.resolve(undefined),
+            fullIdentity.currentPhone
+              ? storage.getContactVerification(
+                identity.id, "phone", fullIdentity.currentPhone, req.appName!,
+              )
+              : Promise.resolve(undefined),
           ])
           : [undefined, undefined];
         return res.json({
@@ -677,10 +681,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           warnings.push("email_missing");
         }
         cleaned.email = null;
-        delete metadata.unverifiedEmail;
       } else {
-        cleaned.email = null;
-        metadata.unverifiedEmail = rawEmail;
+        cleaned.email = rawEmail.toLowerCase();
       }
 
       // Tolerant validation: drop any optional Group B field that fails
@@ -701,7 +703,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       );
       if (matches.conflict) return contactMatchConflict(res);
       const linkedIdentity = await storage.lookupByAppUserId(req.appName!, appUserId);
-      if (matches.identity && linkedIdentity?.id !== matches.identity.id) {
+      if (linkedIdentity && matches.identity && linkedIdentity.id !== matches.identity.id) {
         return contactMatchConflict(res);
       }
       if (
@@ -755,6 +757,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         });
       }
       if (incoming.dateOfBirth === null || incoming.dateOfBirth === "") delete incoming.dateOfBirth;
+      if (incoming.currentPhone && !incoming.phone) {
+        incoming.phone = incoming.currentPhone;
+      }
+      delete incoming.currentPhone;
       const appUserId: string | undefined = incoming.appUserId;
       if (!appUserId || typeof appUserId !== "string") {
         return res.status(400).json({ error: "appUserId is required" });
@@ -781,9 +787,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         }
       }
 
-      // The legacy API has no email OTP attestation in this request. Keep a
-      // valid email in this app's metadata until it is verified; never make it
-      // the central identity's matching key.
+      // Sanitise email; missing or invalid email stays NULL rather than a
+      // fabricated placeholder. Valid emails remain unverified until attested.
       const rawEmail = typeof cleaned.email === "string" ? (cleaned.email as string).trim() : "";
       const emailIsValid = isValidEmail(rawEmail);
       const profileForPatch: Record<string, unknown> = { ...cleaned };
@@ -792,11 +797,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         metadata.rejectedEmailAtIntake = rawEmail.slice(0, 254);
         warnings.push("email_quarantined");
       } else if (emailIsValid) {
-        delete profileForPatch.email;
-        metadata.unverifiedEmail = rawEmail;
+        profileForPatch.email = rawEmail.toLowerCase();
       } else {
         delete profileForPatch.email;
-        delete metadata.unverifiedEmail;
       }
 
       const parseProfile = tolerantParse(
@@ -845,10 +848,38 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return res.json({ identity: identity ? scopeFitnessGoalsToApp(identity, appName) : identity, matched_by: "appUserId", warnings: warnings.length > 0 ? warnings : undefined });
       }
 
-      if (contactMatches.identity) {
-        // Matching contact text alone is not authority to link accounts. The
-        // caller must use the explicit verified/authorized link flow.
-        return contactMatchConflict(res);
+      if (typeof normalisedProfileData.email === "string") {
+        const byEmail = contactMatches.emailIdentity;
+        if (byEmail) {
+          const existingIdentity = await storage.getIdentity(byEmail.id);
+          const existingAppLink = existingIdentity?.appLinks.find((l) => l.appName === appName);
+          if (existingAppLink && existingAppLink.appUserId !== appUserId) {
+            return contactMatchConflict(res);
+          }
+          await storage.ensureAppLink(byEmail.id, appName, appUserId);
+          if (Object.keys(normalisedProfileData).length > 0 || Object.keys(metadata).length > 0) {
+            await storage.patchIdentity(byEmail.id, normalisedProfileData, appName, { metadata });
+          }
+          const identity = await storage.getIdentity(byEmail.id);
+          return res.json({ identity: identity ? scopeFitnessGoalsToApp(identity, appName) : identity, matched_by: "email", warnings: warnings.length > 0 ? warnings : undefined });
+        }
+      }
+
+      if (typeof normalisedProfileData.phone === "string") {
+        const byPhone = contactMatches.phoneMatches[0];
+        if (byPhone) {
+          const existingIdentity = await storage.getIdentity(byPhone.id);
+          const existingAppLink = existingIdentity?.appLinks.find((l) => l.appName === appName);
+          if (existingAppLink && existingAppLink.appUserId !== appUserId) {
+            return contactMatchConflict(res);
+          }
+          await storage.ensureAppLink(byPhone.id, appName, appUserId);
+          if (Object.keys(normalisedProfileData).length > 0 || Object.keys(metadata).length > 0) {
+            await storage.patchIdentity(byPhone.id, normalisedProfileData, appName, { metadata });
+          }
+          const identity = await storage.getIdentity(byPhone.id);
+          return res.json({ identity: identity ? scopeFitnessGoalsToApp(identity, appName) : identity, matched_by: "phone", warnings: warnings.length > 0 ? warnings : undefined });
+        }
       }
 
       // Create path: tolerant — accept if at least one of (email, phone) is usable.
@@ -880,9 +911,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         }
       }
 
-      let createEmail: string | null;
+      let createEmail: string | null = null;
       let rejectedEmail: string | null = null;
-      if (!emailIsValid) {
+      if (emailIsValid) {
+        createEmail = rawEmail.toLowerCase();
+      } else {
         if (rawEmail) {
           rejectedEmail = rawEmail.slice(0, 254);
           metadata.rejectedEmailAtIntake = rejectedEmail;
@@ -890,7 +923,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
           warnings.push("email_missing");
         }
       }
-      createEmail = null;
 
       const { phone: _p, email: _e, ...restProfile } = normalisedProfileData;
       const insertData: InsertBefiterId = {

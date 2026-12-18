@@ -12,8 +12,8 @@ export interface ReassociationAppLink {
 
 export interface ReassociationIdentity {
   id: string;
-  email: string;
-  currentPhone: string;
+  email: string | null;
+  currentPhone: string | null;
   appLinks: ReassociationAppLink[];
   [key: string]: unknown;
 }
@@ -185,9 +185,9 @@ export async function reassociateAppUserInTransaction(
     ? challenge.contactValue.trim().toLowerCase()
     : challenge.contactValue;
   const currentContact = challenge.contactType === "email"
-    ? identity.email.trim().toLowerCase()
+    ? (identity.email ? identity.email.trim().toLowerCase() : null)
     : identity.currentPhone;
-  if (attestedContact !== currentContact) {
+  if (!currentContact || attestedContact !== currentContact) {
     conflict("The verified contact no longer matches the identity", "CONTACT_MISMATCH");
   }
 

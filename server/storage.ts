@@ -296,8 +296,8 @@ export function scopeFitnessGoalsToApp(
 // is stored separately in `rejectedEmailAtIntake` for admin remediation.
 export function isValidEmail(s: unknown): boolean {
   if (typeof s !== "string") return false;
-  const t = s.trim();
-  return t.length > 2 && t.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t);
+  const t = s.trim().toLowerCase();
+  return t.length > 2 && t.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t) && !t.endsWith("@befiter.invalid");
 }
 // Phone is NOT unique (recycled SIMs), so the placeholder must be unique per
 // identity to avoid silently merging two different people behind one row.
@@ -623,17 +623,25 @@ export class DatabaseStorage implements IStorage {
           const oldPhone = existingIdentity.currentPhone;
           await tx.update(befiterIds).set({
             currentPhone: incomingPhone,
-            previousPhones: sql`array_append(${befiterIds.previousPhones}, ${oldPhone}::text)`,
+            ...(oldPhone
+              ? { previousPhones: sql`array_append(${befiterIds.previousPhones}, ${oldPhone}::text)` }
+              : {}),
             updatedAt: new Date(),
           }).where(eq(befiterIds.id, existingIdentity.id));
           await invalidateContactVerificationsTx(tx, existingIdentity.id, "phone");
 
           auditEntries.push(
             { befiterId: existingIdentity.id, appName, fieldChanged: "currentPhone", oldValue: oldPhone, newValue: incomingPhone },
-            { befiterId: existingIdentity.id, appName, fieldChanged: "previousPhones",
-              oldValue: JSON.stringify(existingIdentity.previousPhones ?? []),
-              newValue: JSON.stringify([...(existingIdentity.previousPhones ?? []), oldPhone]) },
           );
+          if (oldPhone) {
+            auditEntries.push({
+              befiterId: existingIdentity.id,
+              appName,
+              fieldChanged: "previousPhones",
+              oldValue: JSON.stringify(existingIdentity.previousPhones ?? []),
+              newValue: JSON.stringify([...(existingIdentity.previousPhones ?? []), oldPhone]),
+            });
+          }
         }
 
         if (auditEntries.length > 0) {
@@ -789,13 +797,21 @@ export class DatabaseStorage implements IStorage {
     if (phone && phone !== existing.currentPhone) {
       const oldPhone = existing.currentPhone;
       dbUpdate.currentPhone = phone;
-      dbUpdate.previousPhones = sql`array_append(${befiterIds.previousPhones}, ${oldPhone}::text)`;
+      if (oldPhone) {
+        dbUpdate.previousPhones = sql`array_append(${befiterIds.previousPhones}, ${oldPhone}::text)`;
+      }
       auditEntries.push(
         { befiterId, appName, fieldChanged: "currentPhone", oldValue: oldPhone, newValue: phone },
-        { befiterId, appName, fieldChanged: "previousPhones",
-          oldValue: JSON.stringify(existing.previousPhones ?? []),
-          newValue: JSON.stringify([...(existing.previousPhones ?? []), oldPhone]) },
       );
+      if (oldPhone) {
+        auditEntries.push({
+          befiterId,
+          appName,
+          fieldChanged: "previousPhones",
+          oldValue: JSON.stringify(existing.previousPhones ?? []),
+          newValue: JSON.stringify([...(existing.previousPhones ?? []), oldPhone]),
+        });
+      }
     }
 
     if (email && email.toLowerCase() !== existing.email) {
@@ -1404,9 +1420,9 @@ export class DatabaseStorage implements IStorage {
       if (!identity) throw new IdentityNotFoundError();
 
       const currentValue = input.contactType === "email"
-        ? identity.email.trim().toLowerCase()
+        ? (identity.email ? identity.email.trim().toLowerCase() : null)
         : identity.currentPhone;
-      if (currentValue !== input.contactValue) {
+      if (!currentValue || currentValue !== input.contactValue) {
         throw new ContactVerificationMismatchError();
       }
 

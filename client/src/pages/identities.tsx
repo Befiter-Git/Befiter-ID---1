@@ -134,8 +134,8 @@ export default function Identities() {
                       {identity.publicBefiterId || <span className="text-muted-foreground">Not assigned</span>}
                     </TableCell>
                     <TableCell className="font-medium">{identity.fullName}</TableCell>
-                    <TableCell className="text-muted-foreground font-mono text-sm">{identity.currentPhone}</TableCell>
-                    <TableCell className="text-muted-foreground text-sm">{identity.email}</TableCell>
+                    <TableCell className="text-muted-foreground font-mono text-sm">{identity.currentPhone || "—"}</TableCell>
+                    <TableCell className="text-muted-foreground text-sm">{identity.email || "—"}</TableCell>
                     <TableCell>
                       <div className="flex flex-wrap gap-1">
                         {identity.appLinks.length === 0 ? (

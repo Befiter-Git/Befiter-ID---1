@@ -13,6 +13,7 @@ import {
   contactVerifications,
   identityUpdates,
   isValidDateOfBirth,
+  publicBefiterIds,
   webhookEvents,
 } from "@shared/schema";
 import { db, pool } from "./db";
@@ -297,6 +298,7 @@ test("end-to-end DOB workflow: Social, Store, unauthorized callers, validation, 
       await db.delete(contactVerifications).where(inArray(contactVerifications.befiterId, createdIdentityIds));
       await db.delete(identityUpdates).where(inArray(identityUpdates.befiterId, createdIdentityIds));
       await db.delete(appLinks).where(inArray(appLinks.befiterId, createdIdentityIds));
+      await db.delete(publicBefiterIds).where(inArray(publicBefiterIds.befiterId, createdIdentityIds));
       await db.delete(befiterIds).where(inArray(befiterIds.id, createdIdentityIds));
       const allHooks = await db.select({ id: webhookEvents.id, payload: webhookEvents.payload }).from(webhookEvents);
       const testHookIds = allHooks
