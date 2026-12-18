@@ -10,12 +10,12 @@ import {
   EmailTakenError,
   IdentityNotFoundError,
   IdentityPermanentError,
+  IdentityAssociationConflictError,
   IdentityV2RequiredError,
   LeadNotFoundError,
   extractMetadataBucket,
   isValidEmail,
   quarantineEmailFor,
-  quarantineEmailForApp,
   tolerantParse,
   scopeFitnessGoalsToApp,
 } from "./storage";
@@ -638,8 +638,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       // Route fitnessGoals + unknown keys + provided metadata into per-app bucket
       const { cleaned, metadata } = extractMetadataBucket(incoming);
 
-      // Lenient phone: try to normalise; if it fails or is missing, quarantine
-      // — but only if we have a valid email to anchor the identity.
+      // Keep real contact values separate from app-scoped, unverified intake
+      // metadata. Never persist fabricated phone/email values as identity data.
       const rawEmail = typeof cleaned.email === "string" ? (cleaned.email as string).trim() : "";
       const emailIsValid = isValidEmail(rawEmail);
       const rawPhone = String(cleaned.currentPhone ?? "").trim();
@@ -660,10 +660,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       if (normalisedPhone) {
         cleaned.currentPhone = normalisedPhone;
       } else {
-        // Quarantine phone: store nothing in DB column would violate NOT NULL,
-        // so persist a unique placeholder; raw is preserved in metadata bucket.
-        const placeholder = `unknown-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-        cleaned.currentPhone = placeholder;
+        cleaned.currentPhone = null;
         if (rawPhone) {
           metadata.rejectedPhoneAtIntake = rawPhone;
           warnings.push("phone_quarantined");
@@ -679,14 +676,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         } else {
           warnings.push("email_missing");
         }
-        // Use a deterministic quarantine email keyed to (appName, appUserId) so
-        // repeated calls from the same caller always hash to the same placeholder
-        // and hit the existingByEmail match in createOrUpdateIdentity rather than
-        // creating a new row. Phone-based lookup is intentionally avoided: phone
-        // is not unique (recycled SIMs) and would risk linking to the wrong person.
-        cleaned.email = quarantineEmailForApp(req.appName!, appUserId);
+        cleaned.email = null;
+        delete metadata.unverifiedEmail;
       } else {
-        cleaned.email = rawEmail;
+        cleaned.email = null;
+        metadata.unverifiedEmail = rawEmail;
       }
 
       // Tolerant validation: drop any optional Group B field that fails
@@ -702,10 +696,14 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       for (const f of parsed.dropped) warnings.push(`field_dropped:${f}`);
 
       const matches = await resolveContactMatches(
-        parsed.data.email,
+        emailIsValid ? rawEmail : undefined,
         normalisedPhone ?? undefined,
       );
       if (matches.conflict) return contactMatchConflict(res);
+      const linkedIdentity = await storage.lookupByAppUserId(req.appName!, appUserId);
+      if (matches.identity && linkedIdentity?.id !== matches.identity.id) {
+        return contactMatchConflict(res);
+      }
       if (
         matches.identity
         && parsed.data.dateOfBirth !== undefined
@@ -730,6 +728,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
     } catch (err) {
       if (err instanceof IdentityV2RequiredError) {
         return res.status(409).json({ error: err.message, code: err.code });
+      }
+      if (err instanceof IdentityAssociationConflictError) {
+        return contactMatchConflict(res);
       }
       console.error(err);
       return res.status(500).json({ error: "Failed to create identity" });
@@ -763,9 +764,8 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const { cleaned, metadata } = extractMetadataBucket(incoming);
       const appName = req.appName!;
 
-      // Tolerant phone: try to normalise; if it fails, keep the raw value for
-      // lookup but mark as quarantinable. We'll only 422 on the create path
-      // when both contact methods are unusable.
+      // Tolerant phone: normalize real numbers, but never persist an
+      // `unknown-*` fallback as a contact value.
       let upsertPhoneNormalisedOk = true;
       const rawPhoneForCreate: string = cleaned.phone ? String(cleaned.phone) : "";
       if (cleaned.phone) {
@@ -781,18 +781,22 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         }
       }
 
-      // Sanitise email; if invalid and we have a phone, we'll quarantine on create
+      // The legacy API has no email OTP attestation in this request. Keep a
+      // valid email in this app's metadata until it is verified; never make it
+      // the central identity's matching key.
       const rawEmail = typeof cleaned.email === "string" ? (cleaned.email as string).trim() : "";
       const emailIsValid = isValidEmail(rawEmail);
       const profileForPatch: Record<string, unknown> = { ...cleaned };
       if (rawEmail && !emailIsValid) {
-        // never PATCH email with a bad value
         delete profileForPatch.email;
+        metadata.rejectedEmailAtIntake = rawEmail.slice(0, 254);
         warnings.push("email_quarantined");
       } else if (emailIsValid) {
-        profileForPatch.email = rawEmail;
+        delete profileForPatch.email;
+        metadata.unverifiedEmail = rawEmail;
       } else {
         delete profileForPatch.email;
+        delete metadata.unverifiedEmail;
       }
 
       const parseProfile = tolerantParse(
@@ -807,7 +811,7 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const normalisedProfileData: PatchBefiterId = parseProfile.data as PatchBefiterId;
 
       const contactMatches = await resolveContactMatches(
-        typeof normalisedProfileData.email === "string" ? normalisedProfileData.email : undefined,
+        emailIsValid ? rawEmail : undefined,
         typeof normalisedProfileData.phone === "string" ? normalisedProfileData.phone : undefined,
       );
       if (contactMatches.conflict) return contactMatchConflict(res);
@@ -841,28 +845,10 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         return res.json({ identity: identity ? scopeFitnessGoalsToApp(identity, appName) : identity, matched_by: "appUserId", warnings: warnings.length > 0 ? warnings : undefined });
       }
 
-      if (typeof normalisedProfileData.email === "string") {
-        const byEmail = contactMatches.emailIdentity;
-        if (byEmail) {
-          await storage.ensureAppLink(byEmail.id, appName, appUserId);
-          if (Object.keys(normalisedProfileData).length > 0 || Object.keys(metadata).length > 0) {
-            await storage.patchIdentity(byEmail.id, normalisedProfileData, appName, { metadata });
-          }
-          const identity = await storage.getIdentity(byEmail.id);
-          return res.json({ identity: identity ? scopeFitnessGoalsToApp(identity, appName) : identity, matched_by: "email", warnings: warnings.length > 0 ? warnings : undefined });
-        }
-      }
-
-      if (typeof normalisedProfileData.phone === "string") {
-        const byPhone = contactMatches.phoneMatches[0];
-        if (byPhone) {
-          await storage.ensureAppLink(byPhone.id, appName, appUserId);
-          if (Object.keys(normalisedProfileData).length > 0 || Object.keys(metadata).length > 0) {
-            await storage.patchIdentity(byPhone.id, normalisedProfileData, appName, { metadata });
-          }
-          const identity = await storage.getIdentity(byPhone.id);
-          return res.json({ identity: identity ? scopeFitnessGoalsToApp(identity, appName) : identity, matched_by: "phone", warnings: warnings.length > 0 ? warnings : undefined });
-        }
+      if (contactMatches.identity) {
+        // Matching contact text alone is not authority to link accounts. The
+        // caller must use the explicit verified/authorized link flow.
+        return contactMatchConflict(res);
       }
 
       // Create path: tolerant — accept if at least one of (email, phone) is usable.
@@ -873,11 +859,11 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       const phoneStr = typeof normalisedProfileData.phone === "string"
         ? normalisedProfileData.phone
         : (rawPhoneForCreate || "");
-      let createPhone: string;
+      let createPhone: string | null;
       if (phoneStr && upsertPhoneNormalisedOk) {
         try { createPhone = normalisePhone(phoneStr); }
-        catch { createPhone = ""; }
-      } else { createPhone = ""; }
+        catch { createPhone = null; }
+      } else { createPhone = null; }
 
       if (!emailIsValid && !createPhone) {
         return res.status(422).json({
@@ -886,7 +872,6 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         });
       }
       if (!createPhone) {
-        createPhone = `unknown-${randomUUID().replace(/-/g, "").slice(0, 12)}`;
         if (rawPhoneForCreate) {
           metadata.rejectedPhoneAtIntake = rawPhoneForCreate;
           if (!warnings.includes("phone_quarantined")) warnings.push("phone_quarantined");
@@ -895,18 +880,17 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
         }
       }
 
-      let createEmail: string;
+      let createEmail: string | null;
       let rejectedEmail: string | null = null;
-      if (emailIsValid) {
-        createEmail = rawEmail.toLowerCase();
-      } else {
+      if (!emailIsValid) {
         if (rawEmail) {
           rejectedEmail = rawEmail.slice(0, 254);
+          metadata.rejectedEmailAtIntake = rejectedEmail;
         } else if (!warnings.includes("email_missing")) {
           warnings.push("email_missing");
         }
-        createEmail = quarantineEmailForApp(appName, appUserId);
       }
+      createEmail = null;
 
       const { phone: _p, email: _e, ...restProfile } = normalisedProfileData;
       const insertData: InsertBefiterId = {
@@ -934,6 +918,9 @@ export async function registerRoutes(httpServer: Server, app: Express): Promise<
       }
       if (err instanceof EmailTakenError || (err as { code?: string })?.code === "EMAIL_TAKEN") {
         return res.status(409).json({ error: "Email already in use" });
+      }
+      if (err instanceof IdentityAssociationConflictError) {
+        return contactMatchConflict(res);
       }
       console.error(err);
       return res.status(500).json({ error: "Failed to upsert identity" });

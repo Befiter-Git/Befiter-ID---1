@@ -29,9 +29,9 @@ export const adminAuditLog = pgTable("admin_audit_log", {
 export const befiterIds = pgTable("befiter_ids", {
   id: varchar("id", { length: 50 }).primaryKey().default(sql`gen_random_uuid()`),
   fullName: text("full_name").notNull(),
-  currentPhone: text("current_phone").notNull(),
+  currentPhone: text("current_phone"),
   previousPhones: text("previous_phones").array().default(sql`'{}'`),
-  email: text("email").notNull().unique(),
+  email: text("email").unique(),
   dateOfBirth: date("date_of_birth"),
   gender: text("gender"),
   profilePhoto: text("profile_photo"),
@@ -154,8 +154,8 @@ export const insertBefiterIdSchema = createInsertSchema(befiterIds).omit({
   previousPhones: true,
 }).extend({
   fullName: z.string().min(1, "Full name is required").max(200),
-  currentPhone: z.string().min(1, "Phone is required").max(30),
-  email: z.string().min(1, "Email is required").max(254),
+  currentPhone: z.string().min(1, "Phone is required").max(30).nullable().optional(),
+  email: z.string().min(1, "Email is required").max(254).nullable().optional(),
   profilePhoto: z.string().max(2048).optional(),
   country: z.string().max(100).optional(),
   state: z.string().max(100).optional(),

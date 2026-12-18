@@ -198,7 +198,7 @@ export class IdentityV2Storage {
         const [created] = await tx.insert(befiterIds).values({
           fullName: request.fullName, currentPhone: phone,
           // An unverified email is never stored as a matching primary email.
-          email: verification?.contactType === "email" ? email! : `quarantine.${randomUUID()}@befiter.invalid`,
+          email: verification?.contactType === "email" ? email! : null,
           dateOfBirth: request.dateOfBirth, gender: request.gender,
           identityTag: "member", previousPhones: [],
         }).returning();

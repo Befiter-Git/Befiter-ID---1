@@ -156,6 +156,11 @@ export class EmailTakenError extends Error {
   constructor() { super("Email already belongs to another identity"); }
 }
 
+export class IdentityAssociationConflictError extends Error {
+  code = "IDENTITY_ASSOCIATION_CONFLICT" as const;
+  constructor() { super("The application user is already associated with a different central identity"); }
+}
+
 export class IdentityNotFoundError extends Error {
   code = "IDENTITY_NOT_FOUND" as const;
   constructor() { super("Identity not found"); }
@@ -585,33 +590,49 @@ export class DatabaseStorage implements IStorage {
     const metadata = opts?.metadata ?? {};
     const rejectedEmail = opts?.rejectedEmailAtIntake ?? null;
     return await transactionWithWebhookWake(async (tx) => {
-      const [existingByEmail] = await tx.select().from(befiterIds)
-        .where(eq(befiterIds.email, data.email.toLowerCase())).limit(1);
+      const normalizedEmail = typeof data.email === "string" && data.email.trim()
+        ? data.email.trim().toLowerCase()
+        : null;
+      const incomingPhone = typeof data.currentPhone === "string" &&
+        data.currentPhone.trim() &&
+        !data.currentPhone.startsWith("unknown-")
+        ? data.currentPhone.trim()
+        : null;
+      const [existingAppLink] = await tx.select().from(appLinks)
+        .where(and(eq(appLinks.appName, appName), eq(appLinks.appUserId, appUserId)))
+        .limit(1);
+      const [existingByAppUser] = existingAppLink
+        ? await tx.select().from(befiterIds).where(eq(befiterIds.id, existingAppLink.befiterId)).limit(1)
+        : [];
+      const [existingByEmail] = normalizedEmail
+        ? await tx.select().from(befiterIds).where(eq(befiterIds.email, normalizedEmail)).limit(1)
+        : [];
+      if (existingByAppUser && existingByEmail && existingByAppUser.id !== existingByEmail.id) {
+        throw new IdentityAssociationConflictError();
+      }
+      const existingIdentity = existingByAppUser ?? existingByEmail;
 
-      if (existingByEmail) {
-        await assertLegacyContactMutationAllowed(tx, existingByEmail.id);
-        // Never overwrite an existing real phone with a quarantine placeholder
-        // (`unknown-…`). If the incoming phone is a placeholder, treat phone
-        // as "no change" for an already-known identity.
-        const incomingIsPlaceholder = typeof data.currentPhone === "string"
-          && data.currentPhone.startsWith("unknown-");
-        const samePhone = existingByEmail.currentPhone === data.currentPhone || incomingIsPlaceholder;
+      if (existingIdentity) {
+        await assertLegacyContactMutationAllowed(tx, existingIdentity.id);
+        // Never overwrite an existing real phone with an unknown or absent value.
+        // A missing phone means "no change" for an already-known identity.
+        const samePhone = !incomingPhone || existingIdentity.currentPhone === incomingPhone;
         const auditEntries: { befiterId: string; appName: string; fieldChanged: string; oldValue: string | null; newValue: string | null }[] = [];
 
         if (!samePhone) {
-          const oldPhone = existingByEmail.currentPhone;
+          const oldPhone = existingIdentity.currentPhone;
           await tx.update(befiterIds).set({
-            currentPhone: data.currentPhone,
+            currentPhone: incomingPhone,
             previousPhones: sql`array_append(${befiterIds.previousPhones}, ${oldPhone}::text)`,
             updatedAt: new Date(),
-          }).where(eq(befiterIds.id, existingByEmail.id));
-          await invalidateContactVerificationsTx(tx, existingByEmail.id, "phone");
+          }).where(eq(befiterIds.id, existingIdentity.id));
+          await invalidateContactVerificationsTx(tx, existingIdentity.id, "phone");
 
           auditEntries.push(
-            { befiterId: existingByEmail.id, appName, fieldChanged: "currentPhone", oldValue: oldPhone, newValue: data.currentPhone },
-            { befiterId: existingByEmail.id, appName, fieldChanged: "previousPhones",
-              oldValue: JSON.stringify(existingByEmail.previousPhones ?? []),
-              newValue: JSON.stringify([...(existingByEmail.previousPhones ?? []), oldPhone]) },
+            { befiterId: existingIdentity.id, appName, fieldChanged: "currentPhone", oldValue: oldPhone, newValue: incomingPhone },
+            { befiterId: existingIdentity.id, appName, fieldChanged: "previousPhones",
+              oldValue: JSON.stringify(existingIdentity.previousPhones ?? []),
+              newValue: JSON.stringify([...(existingIdentity.previousPhones ?? []), oldPhone]) },
           );
         }
 
@@ -619,21 +640,24 @@ export class DatabaseStorage implements IStorage {
           await tx.insert(identityUpdates).values(auditEntries);
         }
 
-        const existingLink = await tx.select().from(appLinks)
-          .where(and(eq(appLinks.befiterId, existingByEmail.id), eq(appLinks.appName, appName)))
+        const [existingLink] = await tx.select().from(appLinks)
+          .where(and(eq(appLinks.befiterId, existingIdentity.id), eq(appLinks.appName, appName)))
           .limit(1);
-        const linkInserted = existingLink.length === 0;
+        if (existingLink && existingLink.appUserId !== appUserId) {
+          throw new IdentityAssociationConflictError();
+        }
+        const linkInserted = !existingLink;
         if (linkInserted) {
-          await tx.insert(appLinks).values({ befiterId: existingByEmail.id, appName, appUserId, metadata });
+          await tx.insert(appLinks).values({ befiterId: existingIdentity.id, appName, appUserId, metadata });
           if (metadata && "fitnessGoals" in metadata) {
-            await this.mirrorFitnessGoalsToLegacyTx(tx, existingByEmail.id);
+            await this.mirrorFitnessGoalsToLegacyTx(tx, existingIdentity.id);
           }
         } else if (Object.keys(metadata).length > 0) {
-          await this.upsertAppLinkMetadataTx(tx, existingByEmail.id, appName, metadata);
+          await this.upsertAppLinkMetadataTx(tx, existingIdentity.id, appName, metadata);
         }
 
-        const [identityRow] = await tx.select().from(befiterIds).where(eq(befiterIds.id, existingByEmail.id)).limit(1);
-        const links = await tx.select().from(appLinks).where(eq(appLinks.befiterId, existingByEmail.id));
+        const [identityRow] = await tx.select().from(befiterIds).where(eq(befiterIds.id, existingIdentity.id)).limit(1);
+        const links = await tx.select().from(appLinks).where(eq(appLinks.befiterId, existingIdentity.id));
         const identity = await serializeIdentityTx(tx, identityRow, links);
 
         if (auditEntries.length > 0) {
@@ -653,11 +677,23 @@ export class DatabaseStorage implements IStorage {
 
       const [newIdentity] = await tx.insert(befiterIds).values({
         ...data,
-        email: data.email.toLowerCase(),
+        email: normalizedEmail,
+        currentPhone: incomingPhone,
         previousPhones: [],
         identityTag: "member",
         rejectedEmailAtIntake: rejectedEmail,
       }).returning();
+
+      const publicId = await ensurePublicBefiterIdTx(tx, newIdentity.id);
+      if (publicId.assigned) {
+        await tx.insert(identityUpdates).values({
+          befiterId: newIdentity.id,
+          appName,
+          fieldChanged: "publicBefiterId",
+          oldValue: null,
+          newValue: publicId.publicBefiterId,
+        });
+      }
 
       if (newIdentity.dateOfBirth) {
         await tx.insert(identityUpdates).values([
