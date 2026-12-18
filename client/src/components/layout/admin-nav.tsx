@@ -61,19 +61,16 @@ export function AdminNav() {
             </Link>
           );
         })}
-      </nav>
-
-      <div className="px-3 pt-4 pb-8 border-t border-sidebar-border">
         <button
           data-testid="button-logout"
           onClick={() => logoutMutation.mutate()}
           disabled={logoutMutation.isPending}
-          className="flex items-center gap-3 px-3 py-2 rounded-md text-sm font-medium text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground transition-colors w-full"
+          className="mt-3 flex items-center gap-3 px-3 py-2 rounded-md text-sm font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-60 transition-colors w-full"
         >
           <LogOut className="w-4 h-4" />
           Logout
         </button>
-      </div>
+      </nav>
     </aside>
   );
 }
