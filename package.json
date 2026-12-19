@@ -12,6 +12,8 @@
     "test:api-keys": "tsx --test server/api-key-overlap.test.ts",
     "test:identity-v2": "tsx --test server/identity-lifecycle-v2.test.ts",
     "test:public-id-assignment": "tsx --test server/public-id-assignment.test.ts",
+    "test:public-id-target-cohort": "tsx --test server/public-id-target-cohort.test.ts",
+    "assign:two-public-ids": "tsx scripts/assign-two-public-ids.ts",
     "test:webhook-publisher": "tsx --test server/webhook-publisher.test.ts",
     "rehearsal:public-id-backfill": "tsx scripts/rehearse-public-id-backfill.ts",
     "assign:public-ids": "tsx scripts/assign-public-ids.ts",
